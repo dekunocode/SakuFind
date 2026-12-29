@@ -7,7 +7,7 @@ use crate::ui::text_input::TextInput;
 use crate::ui::theme::Theme;
 
 actions!(
-    deku_command_palette,
+    command_palette_actions,
     [PaletteSelectPrev, PaletteSelectNext]
 );
 

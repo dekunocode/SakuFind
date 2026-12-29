@@ -190,6 +190,16 @@ const KEYS: &[&str] = &[
     "settings.cache_path",
     "settings.clear_cache",
     "settings.offline_info",
+    "update.section_title",
+    "update.auto_check",
+    "update.check_now",
+    "update.checking",
+    "update.up_to_date",
+    "update.available",
+    "update.install_now",
+    "update.downloading",
+    "update.verifying",
+    "update.open_releases",
     "palette.placeholder",
     "palette.empty",
     "palette.hint_navigate",
@@ -206,11 +216,15 @@ const KEYS: &[&str] = &[
     "palette.cmd.toggle_sendto",
     "palette.cmd.open_settings",
     "palette.cmd.clear_cache",
+    "palette.cmd.check_update",
 ];
 
 fn lookup_ja(key: &str) -> &'static str {
     match key {
+        #[cfg(not(feature = "offline"))]
         "window.title" => "SakuFind — ローカル爆速ファイル＆文書横断検索",
+        #[cfg(feature = "offline")]
+        "window.title" => "なんでも検索くん — ローカル爆速ファイル＆文書横断検索",
         "toolbar.tagline" => "オフライン横断検索",
         "toolbar.offline_badge" => "完全オフライン",
         "toolbar.palette_tooltip" => "コマンドパレット (Ctrl+K)",
@@ -315,6 +329,16 @@ fn lookup_ja(key: &str) -> &'static str {
         "settings.cache_path" => "保存先",
         "settings.clear_cache" => "キャッシュ全削除",
         "settings.offline_info" => "完全オフラインビルド（ネットワーク通信ゼロ・Local Tools）",
+        "update.section_title" => "アップデート",
+        "update.auto_check" => "起動時に自動確認（1日1回）",
+        "update.check_now" => "今すぐ更新確認",
+        "update.checking" => "最新リリースを確認中…",
+        "update.up_to_date" => "最新バージョンです",
+        "update.available" => "新しいバージョンが利用可能です",
+        "update.install_now" => "今すぐ更新して再起動",
+        "update.downloading" => "ダウンロード中…",
+        "update.verifying" => "SHA-256 検証中…",
+        "update.open_releases" => "リリースページを開く",
         "palette.placeholder" => "コマンドを検索…",
         "palette.empty" => "一致するコマンドがありません",
         "palette.hint_navigate" => "↑↓ 移動",
@@ -331,13 +355,17 @@ fn lookup_ja(key: &str) -> &'static str {
         "palette.cmd.toggle_sendto" => "エクスプローラー「送る (SendTo)」登録 / 解除",
         "palette.cmd.open_settings" => "設定を開く",
         "palette.cmd.clear_cache" => "本文キャッシュをクリア",
+        "palette.cmd.check_update" => "アップデートを確認",
         _ => "",
     }
 }
 
 fn lookup_en(key: &str) -> &'static str {
     match key {
+        #[cfg(not(feature = "offline"))]
         "window.title" => "SakuFind — Fast Local File & Document Search",
+        #[cfg(feature = "offline")]
+        "window.title" => "AnyDoc Search — Fast Local File & Document Search",
         "toolbar.tagline" => "Offline Cross-Search",
         "toolbar.offline_badge" => "Offline Build",
         "toolbar.palette_tooltip" => "Command Palette (Ctrl+K)",
@@ -442,6 +470,16 @@ fn lookup_en(key: &str) -> &'static str {
         "settings.cache_path" => "Location",
         "settings.clear_cache" => "Clear Cache",
         "settings.offline_info" => "Fully offline stealth build (zero network calls · Local Tools)",
+        "update.section_title" => "Updates",
+        "update.auto_check" => "Auto-check on startup (once daily)",
+        "update.check_now" => "Check for Updates",
+        "update.checking" => "Checking latest release…",
+        "update.up_to_date" => "You are up to date",
+        "update.available" => "New version available",
+        "update.install_now" => "Update & Restart",
+        "update.downloading" => "Downloading…",
+        "update.verifying" => "Verifying SHA-256…",
+        "update.open_releases" => "Open Releases Page",
         "palette.placeholder" => "Search commands…",
         "palette.empty" => "No matching commands",
         "palette.hint_navigate" => "↑↓ Navigate",
@@ -458,6 +496,7 @@ fn lookup_en(key: &str) -> &'static str {
         "palette.cmd.toggle_sendto" => "Register / Unregister Explorer SendTo",
         "palette.cmd.open_settings" => "Open Settings",
         "palette.cmd.clear_cache" => "Clear Content Cache",
+        "palette.cmd.check_update" => "Check for Updates",
         _ => "",
     }
 }

@@ -12,7 +12,7 @@ use unicode_segmentation::UnicodeSegmentation;
 use crate::ui::theme::Theme;
 
 actions!(
-    sakufind_text_input,
+    text_input_actions,
     [
         Backspace,
         Delete,
@@ -33,20 +33,20 @@ actions!(
 
 pub fn register_key_bindings(cx: &mut App) {
     cx.bind_keys([
-        KeyBinding::new("backspace", Backspace, Some("SakuTextInput")),
-        KeyBinding::new("delete", Delete, Some("SakuTextInput")),
-        KeyBinding::new("left", Left, Some("SakuTextInput")),
-        KeyBinding::new("right", Right, Some("SakuTextInput")),
-        KeyBinding::new("shift-left", SelectLeft, Some("SakuTextInput")),
-        KeyBinding::new("shift-right", SelectRight, Some("SakuTextInput")),
-        KeyBinding::new("home", Home, Some("SakuTextInput")),
-        KeyBinding::new("end", End, Some("SakuTextInput")),
-        KeyBinding::new("ctrl-a", SelectAll, Some("SakuTextInput")),
-        KeyBinding::new("ctrl-c", Copy, Some("SakuTextInput")),
-        KeyBinding::new("ctrl-v", Paste, Some("SakuTextInput")),
-        KeyBinding::new("ctrl-x", Cut, Some("SakuTextInput")),
-        KeyBinding::new("enter", Submit, Some("SakuTextInput")),
-        KeyBinding::new("escape", Escape, Some("SakuTextInput")),
+        KeyBinding::new("backspace", Backspace, Some("AppTextInput")),
+        KeyBinding::new("delete", Delete, Some("AppTextInput")),
+        KeyBinding::new("left", Left, Some("AppTextInput")),
+        KeyBinding::new("right", Right, Some("AppTextInput")),
+        KeyBinding::new("shift-left", SelectLeft, Some("AppTextInput")),
+        KeyBinding::new("shift-right", SelectRight, Some("AppTextInput")),
+        KeyBinding::new("home", Home, Some("AppTextInput")),
+        KeyBinding::new("end", End, Some("AppTextInput")),
+        KeyBinding::new("ctrl-a", SelectAll, Some("AppTextInput")),
+        KeyBinding::new("ctrl-c", Copy, Some("AppTextInput")),
+        KeyBinding::new("ctrl-v", Paste, Some("AppTextInput")),
+        KeyBinding::new("ctrl-x", Cut, Some("AppTextInput")),
+        KeyBinding::new("enter", Submit, Some("AppTextInput")),
+        KeyBinding::new("escape", Escape, Some("AppTextInput")),
     ]);
 }
 
@@ -721,7 +721,7 @@ impl Render for TextInput {
 
         div()
             .id(self.id.clone())
-            .key_context("SakuTextInput")
+            .key_context("AppTextInput")
             .track_focus(&self.focus_handle(cx))
             .cursor(CursorStyle::IBeam)
             .w_full()

@@ -1,7 +1,7 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use crate::app_meta::{APP_DESCRIPTION, APP_NAME};
+use crate::app_meta::{APP_DESCRIPTION, SENDTO_NAME};
 
 /// Returns `%APPDATA%\Microsoft\Windows\SendTo` (respects `APPDATA` env override for isolated QA).
 pub fn default_sendto_dir() -> Result<PathBuf, String> {
@@ -16,7 +16,7 @@ pub fn default_sendto_dir() -> Result<PathBuf, String> {
 
 /// Returns the `.lnk` shortcut path inside an arbitrary directory.
 pub fn shortcut_path_in(dir: &Path) -> PathBuf {
-    dir.join(format!("{APP_NAME}.lnk"))
+    dir.join(format!("{SENDTO_NAME}.lnk"))
 }
 
 /// Checks whether the shortcut exists in the default Windows SendTo folder.

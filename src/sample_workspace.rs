@@ -5,13 +5,15 @@ use std::path::{Path, PathBuf};
 use image::{Rgba, RgbaImage};
 use lopdf::{Dictionary, Object, Stream, dictionary};
 
-use crate::app_meta::APP_NAME;
+use crate::app_meta::{APP_DISPLAY_EN, APP_DISPLAY_JA, DATA_DIR_NAME};
 
-/// Generates a rich multi-format sample workspace inside `%TEMP%\SakuFind\sample-workspace`
+/// Generates a rich multi-format sample workspace inside `%TEMP%\<DATA_DIR_NAME>\sample-workspace`
 /// (zero bundled assets) so users can experience instant cross-search across PDF, DOCX, XLSX,
 /// PPTX, Rust code, Shift-JIS text, Markdown, and PNG diagram within 3 seconds.
 pub fn ensure_sample_workspace() -> Result<PathBuf, String> {
-    let dir = std::env::temp_dir().join(APP_NAME).join("sample-workspace");
+    let dir = std::env::temp_dir()
+        .join(DATA_DIR_NAME)
+        .join("sample-workspace");
     create_sample_workspace_in(&dir)?;
     Ok(dir)
 }
@@ -77,7 +79,9 @@ fn write_sample_pdf(path: &Path) -> Result<(), String> {
             lopdf::content::Operation::new("Td", vec![52.into(), 770.into()]),
             lopdf::content::Operation::new(
                 "Tj",
-                vec![Object::string_literal("SakuFind Power Supply Design Spec - Page 1 / 2")],
+                vec![Object::string_literal(format!(
+                    "{APP_DISPLAY_EN} Power Supply Design Spec - Page 1 / 2"
+                ))],
             ),
             lopdf::content::Operation::new("ET", vec![]),
             // Dark visible spec body (ASCII for Type1 Helvetica) + invisible UTF-16BE Japanese text layer (Tr 3)
@@ -87,7 +91,9 @@ fn write_sample_pdf(path: &Path) -> Result<(), String> {
             lopdf::content::Operation::new("Td", vec![66.into(), 625.into()]),
             lopdf::content::Operation::new(
                 "Tj",
-                vec![Object::string_literal("SakuFind Power Supply Design Specification v1.2")],
+                vec![Object::string_literal(format!(
+                    "{APP_DISPLAY_EN} Power Supply Design Specification v1.2"
+                ))],
             ),
             lopdf::content::Operation::new("Td", vec![0.into(), (-22).into()]),
             lopdf::content::Operation::new(
@@ -419,18 +425,18 @@ fn write_sample_pptx(path: &Path) -> Result<(), String> {
 
     z.start_file("ppt/slides/slide2.xml", opts)
         .map_err(|e| e.to_string())?;
-    z.write_all(
+    let slide2 = format!(
         r#"<?xml version="1.0" encoding="UTF-8"?>
 <p:sld xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main"
        xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main">
   <p:cSld><p:spTree><p:sp><p:txBody>
     <a:p><a:r><a:t>検証スケジュールと EMC ノイズ対策マイルストーン</a:t></a:r></a:p>
-    <a:p><a:r><a:t>SakuFind による設計仕様書・BOM・ソースコードの一元検索</a:t></a:r></a:p>
+    <a:p><a:r><a:t>{APP_DISPLAY_JA} による設計仕様書・BOM・ソースコードの一元検索</a:t></a:r></a:p>
   </p:txBody></p:sp></p:spTree></p:cSld>
 </p:sld>"#
-            .as_bytes(),
-    )
-    .map_err(|e| e.to_string())?;
+    );
+    z.write_all(slide2.as_bytes())
+        .map_err(|e| e.to_string())?;
 
     z.finish().map_err(|e| e.to_string())?;
     Ok(())
@@ -463,17 +469,16 @@ pub fn check_safety(t: &PowerTelemetry) -> Result<(), &'static str> {
 }
 
 fn write_sample_markdown(path: &Path) -> Result<(), String> {
-    let md = r#"# SakuFind サンプルワークスペース
-
-このフォルダには、横断検索を 3 秒で試せるサンプルファイルが含まれています。
-
-## おすすめ検索キーワード
-- `電源回路` — PDF・docx・xlsx・pptx・Rust コードを横断ヒット
-- `ノイズ対策` — PDF (P.2)・議事録・BOM・コードのハイライト確認
-- `ext:xlsx 100uF` — 拡張子フィルタ付き検索
-- `電源 -旧版` — 除外キーワード (`-語`) のテスト
-- `circuit` — 画像ファイル検索＋右ペインサムネイル表示
-"#;
+    let md = format!(
+        "# {APP_DISPLAY_JA} サンプルワークスペース\n\n\
+         このフォルダには、横断検索を 3 秒で試せるサンプルファイルが含まれています。\n\n\
+         ## おすすめ検索キーワード\n\
+         - `電源回路` — PDF・docx・xlsx・pptx・Rust コードを横断ヒット\n\
+         - `ノイズ対策` — PDF (P.2)・議事録・BOM・コードのハイライト確認\n\
+         - `ext:xlsx 100uF` — 拡張子フィルタ付き検索\n\
+         - `電源 -旧版` — 除外キーワード (`-語`) のテスト\n\
+         - `circuit` — 画像ファイル検索＋右ペインサムネイル表示\n"
+    );
     fs::write(path, md).map_err(|e| format!("write md: {e}"))
 }
 

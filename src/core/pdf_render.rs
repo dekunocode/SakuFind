@@ -8,7 +8,7 @@ use flate2::read::ZlibDecoder;
 use pdfium_render::prelude::*;
 use sha2::{Digest, Sha256};
 
-use crate::app_meta::APP_NAME;
+use crate::app_meta::DATA_DIR_NAME;
 
 static PDFIUM_DLL_ZLIB: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/pdfium.dll.zlib"));
 static EXTRACTED_DLL_PATH: OnceLock<Result<PathBuf, String>> = OnceLock::new();
@@ -37,7 +37,7 @@ fn extract_dll_inner() -> Result<PathBuf, String> {
     let digest = hasher.finalize();
     let hash_prefix: String = digest.iter().take(8).map(|b| format!("{b:02x}")).collect();
 
-    let dir = std::env::temp_dir().join(APP_NAME).join(hash_prefix);
+    let dir = std::env::temp_dir().join(DATA_DIR_NAME).join(hash_prefix);
     fs::create_dir_all(&dir).map_err(|e| format!("Failed to create PDFium temp dir: {e}"))?;
 
     let dll_path = dir.join("pdfium.dll");

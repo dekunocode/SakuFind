@@ -8,7 +8,7 @@ use gpui::{
     KeyBinding, MouseButton, ScrollHandle, Subscription, Window, actions, div, prelude::*, px,
 };
 
-use crate::app_meta::{APP_NAME, APP_VERSION, COMPANY_NAME, IS_OFFLINE_BUILD};
+use crate::app_meta::{APP_VERSION, COMPANY_NAME, IS_OFFLINE_BUILD, display_name};
 use crate::core::index_db::IndexDb;
 use crate::core::pdf_render::render_pdf_page_bgra;
 use crate::core::search::{
@@ -32,6 +32,8 @@ use crate::ui::preview::{
 };
 use crate::ui::text_input::{TextInput, TextInputEvent};
 use crate::ui::theme::{Theme, ThemeMode};
+#[cfg(not(feature = "offline"))]
+use crate::updater::{self, CheckOutcome, UpdateInfo, UpdateProgress};
 use crate::win32;
 
 pub const LEFT_PANE_WIDTH: f32 = 228.0;
@@ -40,7 +42,7 @@ const MAX_RESULTS: usize = 400;
 const PDF_PREVIEW_MAX_DIM: u32 = 1000;
 
 actions!(
-    sakufind_app,
+    app_actions,
     [
         ToggleCommandPalette,
         FocusSearch,
@@ -60,21 +62,21 @@ actions!(
 
 pub fn register_key_bindings(cx: &mut App) {
     cx.bind_keys([
-        KeyBinding::new("ctrl-k", ToggleCommandPalette, Some("SakuFindRoot")),
-        KeyBinding::new("ctrl-l", FocusSearch, Some("SakuFindRoot")),
-        KeyBinding::new("ctrl-f", FocusSearch, Some("SakuFindRoot")),
-        KeyBinding::new("ctrl-o", AddFolderAction, Some("SakuFindRoot")),
-        KeyBinding::new("up", SelectPrevResult, Some("SakuFindRoot")),
-        KeyBinding::new("down", SelectNextResult, Some("SakuFindRoot")),
-        KeyBinding::new("enter", OpenSelectedFile, Some("SakuFindRoot")),
-        KeyBinding::new("ctrl-e", RevealInExplorerAction, Some("SakuFindRoot")),
-        KeyBinding::new("ctrl-shift-c", CopySelectedPath, Some("SakuFindRoot")),
-        KeyBinding::new("ctrl-c", CopySelectedPath, Some("SakuFindList")),
-        KeyBinding::new("f3", JumpNextMatch, Some("SakuFindRoot")),
-        KeyBinding::new("shift-f3", JumpPrevMatch, Some("SakuFindRoot")),
-        KeyBinding::new("pageup", PdfPrevPage, Some("SakuFindRoot")),
-        KeyBinding::new("pagedown", PdfNextPage, Some("SakuFindRoot")),
-        KeyBinding::new("escape", DismissOverlay, Some("SakuFindRoot")),
+        KeyBinding::new("ctrl-k", ToggleCommandPalette, Some("AppRoot")),
+        KeyBinding::new("ctrl-l", FocusSearch, Some("AppRoot")),
+        KeyBinding::new("ctrl-f", FocusSearch, Some("AppRoot")),
+        KeyBinding::new("ctrl-o", AddFolderAction, Some("AppRoot")),
+        KeyBinding::new("up", SelectPrevResult, Some("AppRoot")),
+        KeyBinding::new("down", SelectNextResult, Some("AppRoot")),
+        KeyBinding::new("enter", OpenSelectedFile, Some("AppRoot")),
+        KeyBinding::new("ctrl-e", RevealInExplorerAction, Some("AppRoot")),
+        KeyBinding::new("ctrl-shift-c", CopySelectedPath, Some("AppRoot")),
+        KeyBinding::new("ctrl-c", CopySelectedPath, Some("ResultList")),
+        KeyBinding::new("f3", JumpNextMatch, Some("AppRoot")),
+        KeyBinding::new("shift-f3", JumpPrevMatch, Some("AppRoot")),
+        KeyBinding::new("pageup", PdfPrevPage, Some("AppRoot")),
+        KeyBinding::new("pagedown", PdfNextPage, Some("AppRoot")),
+        KeyBinding::new("escape", DismissOverlay, Some("AppRoot")),
     ]);
 }
 
@@ -91,6 +93,20 @@ enum PaletteAction {
     ToggleSendTo,
     OpenSettings,
     ClearCache,
+    #[cfg(not(feature = "offline"))]
+    CheckUpdate,
+}
+
+#[cfg(not(feature = "offline"))]
+#[derive(Debug, Clone)]
+enum UpdateUiState {
+    Idle,
+    Checking,
+    UpToDate,
+    Available(UpdateInfo),
+    Downloading { downloaded: u64, total: Option<u64> },
+    Verifying,
+    Error(String),
 }
 
 #[derive(Debug, Clone)]
@@ -105,7 +121,7 @@ enum SearchBatch {
     Final(Vec<SearchHit>),
 }
 
-pub struct SakuFindView {
+pub struct MainView {
     focus_handle: FocusHandle,
     list_focus_handle: FocusHandle,
     settings: AppSettings,
@@ -146,15 +162,24 @@ pub struct SakuFindView {
     sendto_registered: bool,
     toast: Option<Toast>,
     toast_seq: u64,
+
+    #[cfg(not(feature = "offline"))]
+    update_busy: bool,
+    #[cfg(not(feature = "offline"))]
+    update_state: UpdateUiState,
+    #[cfg(not(feature = "offline"))]
+    update_available: Option<UpdateInfo>,
+    #[cfg(not(feature = "offline"))]
+    update_banner_dismissed: bool,
 }
 
-impl Focusable for SakuFindView {
+impl Focusable for MainView {
     fn focus_handle(&self, _: &App) -> FocusHandle {
         self.focus_handle.clone()
     }
 }
 
-impl SakuFindView {
+impl MainView {
     pub fn new(
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -308,6 +333,14 @@ impl SakuFindView {
             sendto_registered: sendto::is_registered(),
             toast: None,
             toast_seq: 0,
+            #[cfg(not(feature = "offline"))]
+            update_busy: false,
+            #[cfg(not(feature = "offline"))]
+            update_state: UpdateUiState::Idle,
+            #[cfg(not(feature = "offline"))]
+            update_available: None,
+            #[cfg(not(feature = "offline"))]
+            update_banner_dismissed: false,
         };
 
         let search_fh = view.search_input.read(cx).focus_handle(cx);
@@ -316,6 +349,15 @@ impl SakuFindView {
         if !view.settings.enabled_roots().is_empty() {
             view.trigger_index_sync(false, cx);
             view.trigger_search(cx);
+        }
+
+        #[cfg(not(feature = "offline"))]
+        if updater::should_auto_check(
+            view.settings.auto_check_updates,
+            view.settings.last_update_check_epoch,
+            updater::current_epoch_secs(),
+        ) {
+            view.start_update_check(false, cx);
         }
 
         view
@@ -446,7 +488,7 @@ impl SakuFindView {
         let root_path = removed.path;
         let (tx, rx) = async_channel::bounded(1);
         let _ = std::thread::Builder::new()
-            .name("sakufind-rm-root".into())
+            .name("doc-rm-root".into())
             .spawn(move || {
                 let stats = IndexDb::open(&db_path)
                     .map(|mut db| {
@@ -523,7 +565,7 @@ impl SakuFindView {
         let (tx, rx) = async_channel::bounded(1);
 
         let _ = std::thread::Builder::new()
-            .name("sakufind-index".into())
+            .name("doc-index".into())
             .spawn(move || {
                 let result = IndexDb::open(&db_path).map(|mut db| {
                     let mut total_extracted = 0usize;
@@ -579,7 +621,7 @@ impl SakuFindView {
         let db_path = self.db_path.clone();
         let (tx, rx) = async_channel::bounded(1);
         let _ = std::thread::Builder::new()
-            .name("sakufind-clear".into())
+            .name("doc-clear".into())
             .spawn(move || {
                 let res = IndexDb::open(&db_path).and_then(|mut db| {
                     db.clear_all()?;
@@ -658,7 +700,7 @@ impl SakuFindView {
         let (tx, rx) = async_channel::unbounded();
 
         let _ = std::thread::Builder::new()
-            .name("sakufind-search".into())
+            .name("doc-search".into())
             .spawn(move || {
                 let filename_hits = if parsed.scope != SearchScope::Content {
                     scan_filenames_parallel(&roots, &parsed, respect_gitignore, &cancel, MAX_RESULTS)
@@ -806,7 +848,7 @@ impl SakuFindView {
         let (tx, rx) = async_channel::bounded(1);
 
         let _ = std::thread::Builder::new()
-            .name("sakufind-preview".into())
+            .name("doc-preview".into())
             .spawn(move || {
                 let content = load_preview_blocking(&hit.path, hit.kind, &db_path, &query);
                 let _ = tx.send_blocking(content);
@@ -922,7 +964,7 @@ impl SakuFindView {
         let path_owned = path.to_path_buf();
         let (tx, rx) = async_channel::bounded(1);
         let _ = std::thread::Builder::new()
-            .name("sakufind-pdf-render".into())
+            .name("pdf-render".into())
             .spawn(move || {
                 let res = render_pdf_page_bgra(&path_owned, page_index, PDF_PREVIEW_MAX_DIM, &cancel);
                 let _ = tx.send_blocking((path_owned, res));
@@ -1166,7 +1208,175 @@ impl SakuFindView {
                 keywords: "clear cache reset sqlite キャッシュ 削除 クリア".into(),
                 enabled: true,
             },
+            #[cfg(not(feature = "offline"))]
+            PaletteItem {
+                action: PaletteAction::CheckUpdate,
+                title: loc.t("palette.cmd.check_update").into(),
+                subtitle: None,
+                shortcut: None,
+                keywords: "update check release version アップデート 更新 確認".into(),
+                enabled: !self.update_busy,
+            },
         ]
+    }
+
+    #[cfg(not(feature = "offline"))]
+    fn start_update_check(&mut self, manual: bool, cx: &mut Context<Self>) {
+        if self.update_busy {
+            return;
+        }
+        self.update_busy = true;
+        if manual {
+            self.update_state = UpdateUiState::Checking;
+            cx.notify();
+        }
+
+        let (tx, rx) = async_channel::bounded::<Result<CheckOutcome, String>>(1);
+        let spawn_res = std::thread::Builder::new()
+            .name("updater-check".into())
+            .spawn(move || {
+                let _ = tx.send_blocking(updater::check_latest_release());
+            });
+        if let Err(err) = spawn_res {
+            self.update_busy = false;
+            if manual {
+                self.update_state = UpdateUiState::Error(format!("Failed to start check: {err}"));
+                cx.notify();
+            }
+            return;
+        }
+
+        cx.spawn(async move |this, cx| {
+            let result = rx
+                .recv()
+                .await
+                .unwrap_or_else(|_| Err("Update check interrupted".into()));
+            let _ = this.update(cx, |view, cx| {
+                view.update_busy = false;
+                match result {
+                    Ok(CheckOutcome::UpdateAvailable(info)) => {
+                        view.settings.last_update_check_epoch = updater::current_epoch_secs();
+                        view.persist_settings();
+                        view.update_available = Some(info.clone());
+                        view.update_banner_dismissed = false;
+                        view.update_state = UpdateUiState::Available(info);
+                        cx.notify();
+                    }
+                    Ok(CheckOutcome::UpToDate) => {
+                        view.settings.last_update_check_epoch = updater::current_epoch_secs();
+                        view.persist_settings();
+                        view.update_available = None;
+                        if manual || view.settings_open {
+                            view.update_state = UpdateUiState::UpToDate;
+                            cx.notify();
+                        }
+                    }
+                    Err(err) => {
+                        if manual || view.settings_open {
+                            view.update_state = UpdateUiState::Error(err);
+                            cx.notify();
+                        }
+                    }
+                }
+            });
+        })
+        .detach();
+    }
+
+    #[cfg(not(feature = "offline"))]
+    fn start_self_update(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.update_busy {
+            return;
+        }
+        let Some(info) = self.update_available.clone() else {
+            return;
+        };
+        if !info.can_self_update() {
+            let _ = updater::open_fallback_url();
+            return;
+        }
+
+        self.update_busy = true;
+        self.update_state = UpdateUiState::Downloading {
+            downloaded: 0,
+            total: info.asset_size,
+        };
+        cx.notify();
+
+        let (tx, rx) = async_channel::unbounded::<UpdateProgress>();
+        let spawn_res = std::thread::Builder::new()
+            .name("updater-dl".into())
+            .spawn(move || {
+                let tx_prog = tx.clone();
+                match updater::download_and_verify_update(&info, |p| {
+                    let _ = tx_prog.send_blocking(p);
+                }) {
+                    Ok(verified) => {
+                        let _ = tx.send_blocking(UpdateProgress::Ready(verified));
+                    }
+                    Err(err) => {
+                        let _ = tx.send_blocking(UpdateProgress::Failed(err));
+                    }
+                }
+            });
+        if let Err(err) = spawn_res {
+            self.update_busy = false;
+            self.update_state = UpdateUiState::Error(format!("Failed to start download: {err}"));
+            cx.notify();
+            return;
+        }
+
+        cx.spawn_in(window, async move |this, cx| {
+            while let Ok(progress) = rx.recv().await {
+                match progress {
+                    UpdateProgress::Downloading { downloaded, total } => {
+                        let _ = this.update(cx, |view, cx| {
+                            view.update_state = UpdateUiState::Downloading { downloaded, total };
+                            cx.notify();
+                        });
+                    }
+                    UpdateProgress::Verifying => {
+                        let _ = this.update(cx, |view, cx| {
+                            view.update_state = UpdateUiState::Verifying;
+                            cx.notify();
+                        });
+                    }
+                    UpdateProgress::Failed(err) => {
+                        let _ = this.update(cx, |view, cx| {
+                            view.update_busy = false;
+                            view.update_state = UpdateUiState::Error(err);
+                            cx.notify();
+                        });
+                        break;
+                    }
+                    UpdateProgress::Ready(verified) => {
+                        let _ = this.update_in(cx, |view, window, cx| {
+                            view.update_busy = false;
+                            if let Err(err) = updater::swap_executable(
+                                &verified.exe_path,
+                                &verified.part_path,
+                                &verified.old_path,
+                            ) {
+                                view.update_state = UpdateUiState::Error(err);
+                                cx.notify();
+                                return;
+                            }
+                            if let Err(err) =
+                                updater::launch_updated_executable(&verified.exe_path)
+                            {
+                                view.update_state = UpdateUiState::Error(err);
+                                cx.notify();
+                                return;
+                            }
+                            view.persist_settings();
+                            window.remove_window();
+                        });
+                        break;
+                    }
+                }
+            }
+        })
+        .detach();
     }
 
     fn execute_palette_action(
@@ -1204,12 +1414,18 @@ impl SakuFindView {
                 cx.notify();
             }
             PaletteAction::ClearCache => self.clear_cache(cx),
+            #[cfg(not(feature = "offline"))]
+            PaletteAction::CheckUpdate => {
+                self.settings_open = true;
+                self.start_update_check(true, cx);
+            }
         }
     }
 
     fn render_toolbar(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
         let t = self.theme;
         let loc = self.loc();
+        let app_label = display_name(self.settings.language);
 
         div()
             .w_full()
@@ -1238,7 +1454,7 @@ impl SakuFindView {
                             .text_size(px(12.0))
                             .font_weight(gpui::FontWeight::BOLD)
                             .text_color(t.accent_text)
-                            .child(APP_NAME),
+                            .child(app_label),
                     )
                     .child(
                         div()
@@ -1825,7 +2041,7 @@ impl SakuFindView {
             } else {
                 div()
                     .id("results-list-scroll")
-                    .key_context("SakuFindList")
+                    .key_context("ResultList")
                     .track_focus(&self.list_focus_handle)
                     .flex_1()
                     .min_h_0()
@@ -2174,7 +2390,7 @@ impl SakuFindView {
                                         .child(format!(
                                             "{} — {} v{}",
                                             loc.t("settings.title"),
-                                            APP_NAME,
+                                            display_name(self.settings.language),
                                             APP_VERSION
                                         )),
                                 )
@@ -2351,6 +2567,7 @@ impl SakuFindView {
                                             }),
                                         )),
                                 )
+                                .children(self.render_update_settings_section(cx))
                                 // Build metadata / Offline notice
                                 .child(
                                     div()
@@ -2363,7 +2580,10 @@ impl SakuFindView {
                                         .child(if IS_OFFLINE_BUILD {
                                             loc.t("settings.offline_info").to_string()
                                         } else {
-                                            format!("{APP_NAME} v{APP_VERSION} · {COMPANY_NAME}")
+                                            format!(
+                                                "{} v{APP_VERSION} · {COMPANY_NAME}",
+                                                display_name(self.settings.language)
+                                            )
                                         }),
                                 ),
                         ),
@@ -2371,9 +2591,200 @@ impl SakuFindView {
                 .into_any_element(),
         )
     }
+
+    #[cfg(not(feature = "offline"))]
+    fn render_update_settings_section(
+        &mut self,
+        cx: &mut Context<Self>,
+    ) -> Option<gpui::AnyElement> {
+        let t = self.theme;
+        let loc = self.loc();
+        let auto_on = self.settings.auto_check_updates;
+        let busy = self.update_busy;
+        let can_install = self
+            .update_available
+            .as_ref()
+            .is_some_and(|u| u.can_self_update())
+            && !busy;
+
+        let status_text: Option<(String, gpui::Hsla)> = match &self.update_state {
+            UpdateUiState::Idle => None,
+            UpdateUiState::Checking => Some((loc.t("update.checking").into(), t.accent)),
+            UpdateUiState::UpToDate => Some((
+                format!("{} (v{APP_VERSION})", loc.t("update.up_to_date")),
+                t.success,
+            )),
+            UpdateUiState::Available(info) => Some((
+                format!("{} : v{}", loc.t("update.available"), info.version),
+                t.accent,
+            )),
+            UpdateUiState::Downloading { downloaded, total } => {
+                let msg = match total {
+                    Some(tot) if *tot > 0 => {
+                        let pct = ((*downloaded as f64 / *tot as f64) * 100.0).min(100.0) as u32;
+                        format!("{} {pct}%", loc.t("update.downloading"))
+                    }
+                    _ => format!("{} {}", loc.t("update.downloading"), format_size(*downloaded)),
+                };
+                Some((msg, t.accent))
+            }
+            UpdateUiState::Verifying => Some((loc.t("update.verifying").into(), t.accent)),
+            UpdateUiState::Error(e) => Some((e.clone(), t.danger)),
+        };
+
+        Some(
+            div()
+                .p(px(10.0))
+                .rounded(px(7.0))
+                .bg(t.panel_bg)
+                .border_1()
+                .border_color(t.border)
+                .flex()
+                .flex_col()
+                .gap(px(6.0))
+                .child(section_title(loc.t("update.section_title"), t))
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(6.0))
+                        .child(chip_btn(
+                            "btn-update-auto-toggle",
+                            loc.t("update.auto_check"),
+                            auto_on,
+                            t,
+                            cx.listener(|this, _, _, cx| {
+                                this.settings.auto_check_updates =
+                                    !this.settings.auto_check_updates;
+                                this.persist_settings();
+                                cx.notify();
+                            }),
+                        ))
+                        .child(toolbar_btn(
+                            "btn-update-check-now",
+                            loc.t("update.check_now"),
+                            t,
+                            cx.listener(|this, _, _, cx| {
+                                this.start_update_check(true, cx);
+                            }),
+                        )),
+                )
+                .when_some(status_text, |el, (msg, col)| {
+                    el.child(div().text_size(px(11.0)).text_color(col).child(msg))
+                })
+                .when(self.update_available.is_some(), |el| {
+                    el.child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(6.0))
+                            .when(can_install, |row| {
+                                row.child(
+                                    div()
+                                        .id("btn-update-install-now")
+                                        .px(px(10.0))
+                                        .py(px(5.0))
+                                        .rounded(px(5.0))
+                                        .cursor(CursorStyle::PointingHand)
+                                        .bg(t.accent)
+                                        .hover(move |s| s.bg(t.accent_hover))
+                                        .text_size(px(11.0))
+                                        .font_weight(gpui::FontWeight::BOLD)
+                                        .text_color(t.accent_text)
+                                        .on_click(cx.listener(|this, _, window, cx| {
+                                            this.start_self_update(window, cx);
+                                        }))
+                                        .child(loc.t("update.install_now")),
+                                )
+                            })
+                            .child(toolbar_btn(
+                                "btn-update-open-releases",
+                                loc.t("update.open_releases"),
+                                t,
+                                cx.listener(|_, _, _, _| {
+                                    let _ = updater::open_fallback_url();
+                                }),
+                            )),
+                    )
+                })
+                .into_any_element(),
+        )
+    }
+
+    #[cfg(feature = "offline")]
+    fn render_update_settings_section(
+        &mut self,
+        _cx: &mut Context<Self>,
+    ) -> Option<gpui::AnyElement> {
+        None
+    }
+
+    #[cfg(not(feature = "offline"))]
+    fn render_update_banner(&mut self, cx: &mut Context<Self>) -> Option<gpui::AnyElement> {
+        if self.update_banner_dismissed {
+            return None;
+        }
+        let info = self.update_available.as_ref()?;
+        let t = self.theme;
+        let loc = self.loc();
+        let ver = info.version.to_string();
+
+        Some(
+            div()
+                .w_full()
+                .flex_shrink_0()
+                .px(px(12.0))
+                .py(px(5.0))
+                .bg(t.accent_soft)
+                .border_b_1()
+                .border_color(t.accent_border)
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap(px(8.0))
+                .child(
+                    div()
+                        .text_size(px(11.5))
+                        .font_weight(gpui::FontWeight::SEMIBOLD)
+                        .text_color(t.accent)
+                        .child(format!("{} : v{ver}", loc.t("update.available"))),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(6.0))
+                        .child(toolbar_btn(
+                            "btn-banner-update",
+                            loc.t("update.install_now"),
+                            t,
+                            cx.listener(|this, _, window, cx| {
+                                this.settings_open = true;
+                                this.start_self_update(window, cx);
+                            }),
+                        ))
+                        .child(toolbar_btn(
+                            "btn-banner-dismiss",
+                            "×",
+                            t,
+                            cx.listener(|this, _, _, cx| {
+                                this.update_banner_dismissed = true;
+                                cx.notify();
+                            }),
+                        )),
+                )
+                .into_any_element(),
+        )
+    }
+
+    #[cfg(feature = "offline")]
+    fn render_update_banner(&mut self, _cx: &mut Context<Self>) -> Option<gpui::AnyElement> {
+        None
+    }
 }
 
-impl Render for SakuFindView {
+impl Render for MainView {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let t = self.theme;
         let loc = self.loc();
@@ -2441,9 +2852,11 @@ impl Render for SakuFindView {
             cx,
         );
 
+        let update_banner = self.render_update_banner(cx);
+
         div()
-            .id("sakufind-root")
-            .key_context("SakuFindRoot")
+            .id("app-root")
+            .key_context("AppRoot")
             .track_focus(&self.focus_handle)
             .relative()
             .size_full()
@@ -2529,6 +2942,8 @@ impl Render for SakuFindView {
             }))
             // 1. Top Toolbar
             .child(self.render_toolbar(cx))
+            // 1.5 Update Banner (normal build only)
+            .children(update_banner)
             // 2. Inline Toast Bar (never overlaps search input or preview)
             .when_some(self.toast.clone(), |el, toast| {
                 el.child(

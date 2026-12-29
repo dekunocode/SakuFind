@@ -27,19 +27,40 @@ fn main() {
                 .replace(
                     "VALUE \"LegalCopyright\", \"Copyright (c) 2026 deku\"",
                     "VALUE \"LegalCopyright\", \"MIT License\"",
-                );
+                )
+                .replace(
+                    "VALUE \"ProductName\", \"SakuFind\"",
+                    "VALUE \"ProductName\", \"なんでも検索くん\"",
+                )
+                .replace(
+                    "VALUE \"FileDescription\", \"SakuFind - ローカル爆速ファイル＆文書横断検索\"",
+                    "VALUE \"FileDescription\", \"なんでも検索くん - ローカル爆速ファイル＆文書横断検索\"",
+                )
+                .replace(
+                    "VALUE \"InternalName\", \"sakufind.exe\"",
+                    "VALUE \"InternalName\", \"nandemo-kensaku-kun.exe\"",
+                )
+                .replace(
+                    "VALUE \"OriginalFilename\", \"sakufind.exe\"",
+                    "VALUE \"OriginalFilename\", \"nandemo-kensaku-kun.exe\"",
+                )
+                .replace("1 ICON \"sakufind.ico\"", "1 ICON \"app.ico\"");
             assert!(
                 patched.contains("VALUE \"CompanyName\", \"Local Tools\""),
                 "failed to patch CompanyName in offline app.rc"
             );
             assert!(
-                patched.contains("VALUE \"LegalCopyright\", \"MIT License\""),
-                "failed to patch LegalCopyright in offline app.rc"
+                patched.contains("VALUE \"ProductName\", \"なんでも検索くん\""),
+                "failed to patch ProductName in offline app.rc"
+            );
+            assert!(
+                !patched.to_ascii_lowercase().contains("sakufind"),
+                "offline app.rc still contains public name"
             );
             let patched_rc = out_dir.join("app_offline.rc");
             std::fs::write(&patched_rc, patched).expect("failed to write patched app_offline.rc");
-            std::fs::copy("resources/sakufind.ico", out_dir.join("sakufind.ico"))
-                .expect("failed to copy resources/sakufind.ico to OUT_DIR");
+            std::fs::copy("resources/sakufind.ico", out_dir.join("app.ico"))
+                .expect("failed to copy resources/sakufind.ico to OUT_DIR/app.ico");
             patched_rc
         } else {
             PathBuf::from("resources/app.rc")

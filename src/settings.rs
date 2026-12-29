@@ -41,6 +41,10 @@ pub struct AppSettings {
     pub window_width: f64,
     pub window_height: f64,
     pub window_maximized: bool,
+    #[cfg(not(feature = "offline"))]
+    pub auto_check_updates: bool,
+    #[cfg(not(feature = "offline"))]
+    pub last_update_check_epoch: u64,
 }
 
 impl Default for AppSettings {
@@ -59,6 +63,10 @@ impl Default for AppSettings {
             window_width: default_win_w(),
             window_height: default_win_h(),
             window_maximized: false,
+            #[cfg(not(feature = "offline"))]
+            auto_check_updates: true,
+            #[cfg(not(feature = "offline"))]
+            last_update_check_epoch: 0,
         }
     }
 }
