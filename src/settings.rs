@@ -7,10 +7,10 @@ use crate::app_meta::DATA_DIR_NAME;
 use crate::i18n::Language;
 use crate::ui::theme::ThemeMode;
 
-pub const DEFAULT_WINDOW_WIDTH: f32 = 1280.0;
-pub const DEFAULT_WINDOW_HEIGHT: f32 = 800.0;
+pub const DEFAULT_WINDOW_WIDTH: f32 = 1200.0;
+pub const DEFAULT_WINDOW_HEIGHT: f32 = 720.0;
 pub const MIN_WINDOW_WIDTH: f32 = 920.0;
-pub const MIN_WINDOW_HEIGHT: f32 = 580.0;
+pub const MIN_WINDOW_HEIGHT: f32 = 560.0;
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct FolderEntry {
@@ -66,7 +66,8 @@ impl Default for AppSettings {
 impl AppSettings {
     pub fn resolved_window_size(&self, work_w: f32, work_h: f32) -> (f32, f32) {
         let max_w = (work_w - 40.0).max(MIN_WINDOW_WIDTH);
-        let max_h = (work_h - 60.0).max(MIN_WINDOW_HEIGHT);
+        // Reserve 72px for Windows taskbar (40-48px) + window frame so 1366x768 & 1280x720 fit cleanly.
+        let max_h = (work_h - 72.0).max(MIN_WINDOW_HEIGHT);
         let w = (self.window_width as f32).clamp(MIN_WINDOW_WIDTH, max_w);
         let h = (self.window_height as f32).clamp(MIN_WINDOW_HEIGHT, max_h);
         (w, h)
@@ -125,4 +126,34 @@ pub fn save_settings(settings: &AppSettings) -> Result<(), String> {
             .and_then(|_| fs::remove_file(&tmp))
             .map_err(|e| format!("save settings: {e}"))
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ui::app_view::{CENTER_PANE_MIN_WIDTH, LEFT_PANE_WIDTH};
+    use crate::ui::preview::RIGHT_PANE_WIDTH;
+
+    #[test]
+    fn three_panes_fit_within_min_window_width() {
+        let total_min = LEFT_PANE_WIDTH + CENTER_PANE_MIN_WIDTH + RIGHT_PANE_WIDTH;
+        assert!(
+            total_min <= MIN_WINDOW_WIDTH,
+            "3-pane min width {total_min} exceeds MIN_WINDOW_WIDTH {MIN_WINDOW_WIDTH}"
+        );
+    }
+
+    #[test]
+    fn default_window_fits_standard_laptop_screens_with_taskbar_margin() {
+        let s = AppSettings::default();
+        assert_eq!(s.resolved_window_size(1920.0, 1080.0), (1200.0, 720.0));
+        // 1366x768 laptop
+        let (w_768, h_768) = s.resolved_window_size(1366.0, 768.0);
+        assert_eq!(w_768, 1200.0);
+        assert!(h_768 <= 696.0);
+        // 1280x720 / 1920x1080@150% logical px laptop
+        let (w_720, h_720) = s.resolved_window_size(1280.0, 720.0);
+        assert_eq!(w_720, 1200.0);
+        assert!(h_720 <= 648.0);
+    }
 }

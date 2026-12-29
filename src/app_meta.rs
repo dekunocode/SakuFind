@@ -1,5 +1,4 @@
-//! Centralized application identity metadata.
-//! Update these constants to rename the app before public release with minimal diff.
+//! Centralized application identity metadata for SakuFind.
 
 pub const APP_NAME: &str = "SakuFind";
 pub const APP_DESCRIPTION: &str = "SakuFind - Fast Local File & Document Cross-Search";

@@ -16,10 +16,29 @@ use crate::core::types::{FileKind, SearchHit, format_mtime, format_size};
 use crate::i18n::Localizer;
 use crate::ui::theme::Theme;
 
+/// Right-pane fixed width (228 left + 300 center min + 372 right = 900px <= MIN_WINDOW_WIDTH 920px).
+pub const RIGHT_PANE_WIDTH: f32 = 372.0;
+
 /// Cap rendered lines in preview to keep GPUI text shaping instantaneous even on large logs.
 const MAX_PREVIEW_LINES: usize = 500;
 const MAX_THUMB_W: u32 = 720;
 const MAX_THUMB_H: u32 = 460;
+const MAX_PDF_CACHE_ENTRIES: usize = 16;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum PdfPreviewMode {
+    #[default]
+    PageImage,
+    Text,
+}
+
+#[derive(Clone)]
+pub struct PdfPageImage {
+    pub render_image: Arc<RenderImage>,
+    pub width: u32,
+    pub height: u32,
+    pub page_count: usize,
+}
 
 #[derive(Clone)]
 pub struct TextPreviewData {
@@ -58,6 +77,14 @@ pub struct PreviewState {
     pub content: PreviewContent,
     pub active_match: usize,
     pub scroll_handle: ScrollHandle,
+    pub pdf_mode: PdfPreviewMode,
+    pub pdf_mode_user_override: bool,
+    pub pdf_page_index: usize,
+    pub pdf_page_count: usize,
+    pub pdf_page_image: Option<PdfPageImage>,
+    pub pdf_page_loading: bool,
+    pub pdf_page_error: Option<String>,
+    pdf_cache: Vec<((PathBuf, usize), PdfPageImage)>,
 }
 
 impl PreviewState {
@@ -67,6 +94,14 @@ impl PreviewState {
             content: PreviewContent::Empty,
             active_match: 0,
             scroll_handle: ScrollHandle::new(),
+            pdf_mode: PdfPreviewMode::PageImage,
+            pdf_mode_user_override: false,
+            pdf_page_index: 0,
+            pdf_page_count: 0,
+            pdf_page_image: None,
+            pdf_page_loading: false,
+            pdf_page_error: None,
+            pdf_cache: Vec::new(),
         }
     }
 
@@ -75,6 +110,10 @@ impl PreviewState {
             PreviewContent::Text(data) => data.match_line_indices.len(),
             _ => 0,
         }
+    }
+
+    pub fn is_scanned_pdf(&self) -> bool {
+        matches!(&self.content, PreviewContent::Text(d) if d.is_scanned_pdf)
     }
 
     pub fn jump_match(&mut self, delta: isize) {
@@ -95,10 +134,56 @@ impl PreviewState {
             self.scroll_handle.scroll_to_item(line_idx.saturating_sub(3));
         }
     }
+
+    pub fn cache_get(&mut self, path: &Path, page_index: usize) -> Option<PdfPageImage> {
+        let pos = self
+            .pdf_cache
+            .iter()
+            .position(|((p, idx), _)| p == path && *idx == page_index)?;
+        let entry = self.pdf_cache.remove(pos);
+        let cloned = entry.1.clone();
+        self.pdf_cache.push(entry);
+        Some(cloned)
+    }
+
+    pub fn cache_put(&mut self, path: PathBuf, page_index: usize, image: PdfPageImage) {
+        self.pdf_cache
+            .retain(|((p, idx), _)| !(p == &path && *idx == page_index));
+        if self.pdf_cache.len() >= MAX_PDF_CACHE_ENTRIES {
+            self.pdf_cache.remove(0);
+        }
+        self.pdf_cache.push(((path, page_index), image));
+    }
+
+    pub fn clear_pdf_cache(&mut self) {
+        self.pdf_cache.clear();
+    }
+
+    /// Detects the 0-based PDF page index of the first highlighted match (`[P.N]` marker), if any.
+    pub fn first_match_pdf_page(&self) -> usize {
+        let PreviewContent::Text(data) = &self.content else {
+            return 0;
+        };
+        let Some(&match_line) = data.match_line_indices.first() else {
+            return 0;
+        };
+        for line in data.lines[..=match_line.min(data.lines.len().saturating_sub(1))]
+            .iter()
+            .rev()
+        {
+            let trimmed = line.text.trim();
+            if let Some(rest) = trimmed.strip_prefix("[P.").and_then(|s| s.strip_suffix(']'))
+                && let Ok(p) = rest.parse::<usize>()
+                && p >= 1
+            {
+                return p - 1;
+            }
+        }
+        0
+    }
 }
 
-/// Converts an `RgbaImage` into a GPUI `RenderImage` with BGRA channel ordering
-/// (required by GPUI Windows Direct3D backend per `gpui-windows-dev`).
+/// Converts an `RgbaImage` into a GPUI `RenderImage` with BGRA channel ordering.
 pub fn rgba_to_render_image(src: &RgbaImage) -> Arc<RenderImage> {
     let (w, h) = src.dimensions();
     let mut bgra = Vec::with_capacity((w as usize) * (h as usize) * 4);
@@ -108,7 +193,14 @@ pub fn rgba_to_render_image(src: &RgbaImage) -> Arc<RenderImage> {
         bgra.push(px_rgba[0]);
         bgra.push(px_rgba[3]);
     }
-    let frame_img = RgbaImage::from_raw(w, h, bgra).expect("BGRA buffer size matches dimensions");
+    bgra_to_render_image(bgra, w, h)
+}
+
+/// Wraps already-BGRA pixels (such as PDFium `PdfBitmapFormat::BGRA` with `set_reverse_byte_order(false)`)
+/// directly into a GPUI `RenderImage`.
+pub fn bgra_to_render_image(bgra: Vec<u8>, width: u32, height: u32) -> Arc<RenderImage> {
+    let frame_img =
+        RgbaImage::from_raw(width, height, bgra).expect("BGRA buffer size matches dimensions");
     Arc::new(RenderImage::new(smallvec![image::Frame::new(frame_img)]))
 }
 
@@ -149,7 +241,6 @@ pub fn load_preview_blocking(
         }
     }
 
-    // Try cached extracted content first
     let cached = IndexDb::open(db_path)
         .ok()
         .and_then(|db| db.get_cached_content(path));
@@ -195,7 +286,7 @@ pub fn build_text_preview(
         let line_len = raw_line.len();
         let line_start = byte_offset;
         let line_end = line_start + line_len;
-        byte_offset = line_end + 1; // +1 for '\n'
+        byte_offset = line_end + 1;
 
         if lines.len() >= MAX_PREVIEW_LINES {
             break;
@@ -250,13 +341,21 @@ pub fn render_preview_pane<V: 'static>(
     on_copy_path: impl Fn(&mut V, &mut gpui::Window, &mut gpui::Context<V>) + 'static,
     on_prev_hit: impl Fn(&mut V, &mut gpui::Window, &mut gpui::Context<V>) + 'static,
     on_next_hit: impl Fn(&mut V, &mut gpui::Window, &mut gpui::Context<V>) + 'static,
+    on_pdf_mode: impl Fn(&mut V, PdfPreviewMode, &mut gpui::Window, &mut gpui::Context<V>)
+    + Copy
+    + 'static,
+    on_pdf_prev_page: impl Fn(&mut V, &mut gpui::Window, &mut gpui::Context<V>) + 'static,
+    on_pdf_next_page: impl Fn(&mut V, &mut gpui::Window, &mut gpui::Context<V>) + 'static,
     cx: &mut gpui::Context<V>,
 ) -> AnyElement {
     let Some(hit) = selected else {
         return div()
-            .flex_1()
+            .w(px(RIGHT_PANE_WIDTH))
+            .flex_shrink_0()
             .h_full()
             .bg(t.panel_bg)
+            .border_l_1()
+            .border_color(t.border)
             .flex()
             .flex_col()
             .items_center()
@@ -280,183 +379,199 @@ pub fn render_preview_pane<V: 'static>(
             .into_any_element();
     };
 
+    let is_pdf = hit.kind == FileKind::Pdf;
     let kind_color = t.kind_color(hit.kind);
     let match_count = preview.match_count();
     let active_match = preview.active_match;
+    let show_pdf_image = is_pdf && preview.pdf_mode == PdfPreviewMode::PageImage;
+    let is_scanned = preview.is_scanned_pdf() || hit.is_scanned_pdf;
 
-    let body: AnyElement = match &preview.content {
-        PreviewContent::Empty | PreviewContent::Loading => div()
-            .flex_1()
-            .flex()
-            .items_center()
-            .justify_center()
-            .text_size(px(12.0))
-            .text_color(t.text_muted)
-            .child(loc.t("preview.loading"))
-            .into_any_element(),
-
-        PreviewContent::Unsupported(msg) => div()
-            .flex_1()
-            .p(px(16.0))
-            .flex()
-            .flex_col()
-            .gap(px(6.0))
-            .child(
-                div()
-                    .text_size(px(12.0))
-                    .text_color(t.text_secondary)
-                    .child(loc.t("preview.no_text_body")),
-            )
-            .when(!msg.is_empty(), |el| {
-                el.child(
-                    div()
-                        .text_size(px(11.0))
-                        .text_color(t.text_muted)
-                        .child(msg.clone()),
-                )
-            })
-            .into_any_element(),
-
-        PreviewContent::Image(img_data) => div()
-            .flex_1()
-            .min_h_0()
-            .p(px(12.0))
-            .flex()
-            .flex_col()
-            .gap(px(10.0))
-            .child(
-                div()
-                    .flex_1()
-                    .min_h(px(180.0))
-                    .w_full()
-                    .rounded(px(8.0))
-                    .bg(t.bg)
-                    .border_1()
-                    .border_color(t.border)
-                    .p(px(8.0))
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .overflow_hidden()
-                    .child(
-                        img(img_data.render_image.clone())
-                            .w_full()
-                            .h_full()
-                            .object_fit(ObjectFit::Contain),
-                    ),
-            )
-            .child(
-                div()
-                    .px(px(10.0))
-                    .py(px(8.0))
-                    .rounded(px(6.0))
-                    .bg(t.card_bg)
-                    .border_1()
-                    .border_color(t.border)
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .text_size(px(11.0))
-                    .text_color(t.text_secondary)
-                    .child(loc.t("preview.image_meta"))
-                    .child(format!(
-                        "{} × {} px · {} · {}",
-                        img_data.width,
-                        img_data.height,
-                        img_data.format_label,
-                        format_size(hit.size)
-                    )),
-            )
-            .into_any_element(),
-
-        PreviewContent::Text(data) if data.is_scanned_pdf => div()
-            .flex_1()
-            .p(px(16.0))
-            .child(
-                div()
-                    .p(px(14.0))
-                    .rounded(px(8.0))
-                    .bg(t.warning_bg)
-                    .border_1()
-                    .border_color(t.warning_border)
-                    .flex()
-                    .flex_col()
-                    .gap(px(6.0))
-                    .child(
-                        div()
-                            .text_size(px(13.0))
-                            .font_weight(gpui::FontWeight::BOLD)
-                            .text_color(t.warning)
-                            .child(loc.t("preview.scanned_pdf_banner")),
-                    )
-                    .child(
-                        div()
-                            .text_size(px(11.5))
-                            .text_color(t.text_secondary)
-                            .child(loc.t("preview.scanned_pdf_hint")),
-                    ),
-            )
-            .into_any_element(),
-
-        PreviewContent::Text(data) => {
-            let scroll = preview.scroll_handle.clone();
-
-            div()
-                .id("preview-text-scroll")
+    let body: AnyElement = if show_pdf_image {
+        render_pdf_page_body(preview, is_scanned, t, loc)
+    } else {
+        match &preview.content {
+            PreviewContent::Empty | PreviewContent::Loading => div()
                 .flex_1()
-                .min_h_0()
-                .overflow_y_scroll()
-                .track_scroll(&scroll)
-                .px(px(10.0))
-                .py(px(8.0))
+                .flex()
+                .items_center()
+                .justify_center()
+                .text_size(px(12.0))
+                .text_color(t.text_muted)
+                .child(loc.t("preview.loading"))
+                .into_any_element(),
+
+            PreviewContent::Unsupported(msg) => div()
+                .flex_1()
+                .p(px(16.0))
                 .flex()
                 .flex_col()
-                .gap(px(1.0))
-                .children(data.lines.iter().enumerate().map(|(idx, line)| {
-                    let is_active_line = data
-                        .match_line_indices
-                        .get(active_match)
-                        .is_some_and(|&mi| mi == idx);
-                    let styled = build_highlighted_styled_text(
-                        &line.text,
-                        &line.highlights,
-                        active_match,
-                        t,
-                    );
+                .gap(px(6.0))
+                .child(
                     div()
-                        .id(("pv-line", idx))
+                        .text_size(px(12.0))
+                        .text_color(t.text_secondary)
+                        .child(loc.t("preview.no_text_body")),
+                )
+                .when(!msg.is_empty(), |el| {
+                    el.child(
+                        div()
+                            .text_size(px(11.0))
+                            .text_color(t.text_muted)
+                            .child(msg.clone()),
+                    )
+                })
+                .into_any_element(),
+
+            PreviewContent::Image(img_data) => div()
+                .flex_1()
+                .min_h_0()
+                .p(px(12.0))
+                .flex()
+                .flex_col()
+                .gap(px(10.0))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_h(px(180.0))
                         .w_full()
-                        .px(px(6.0))
-                        .py(px(1.5))
-                        .rounded(px(3.0))
-                        .when(is_active_line, |el| el.bg(t.accent_soft))
+                        .rounded(px(8.0))
+                        .bg(t.bg)
+                        .border_1()
+                        .border_color(t.border)
+                        .p(px(8.0))
                         .flex()
-                        .items_start()
-                        .gap(px(8.0))
+                        .items_center()
+                        .justify_center()
+                        .overflow_hidden()
+                        .child(
+                            img(img_data.render_image.clone())
+                                .w_full()
+                                .h_full()
+                                .object_fit(ObjectFit::Contain),
+                        ),
+                )
+                .child(
+                    div()
+                        .px(px(10.0))
+                        .py(px(8.0))
+                        .rounded(px(6.0))
+                        .bg(t.card_bg)
+                        .border_1()
+                        .border_color(t.border)
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .text_size(px(11.0))
+                        .text_color(t.text_secondary)
+                        .child(loc.t("preview.image_meta"))
+                        .child(format!(
+                            "{} × {} px · {} · {}",
+                            img_data.width,
+                            img_data.height,
+                            img_data.format_label,
+                            format_size(hit.size)
+                        )),
+                )
+                .into_any_element(),
+
+            PreviewContent::Text(data) if data.is_scanned_pdf => div()
+                .flex_1()
+                .p(px(16.0))
+                .child(
+                    div()
+                        .p(px(14.0))
+                        .rounded(px(8.0))
+                        .bg(t.warning_bg)
+                        .border_1()
+                        .border_color(t.warning_border)
+                        .flex()
+                        .flex_col()
+                        .gap(px(6.0))
                         .child(
                             div()
-                                .flex_shrink_0()
-                                .w(px(32.0))
-                                .text_size(px(10.5))
-                                .text_color(t.text_muted)
-                                .child(format!("{:>3}", line.line_no)),
+                                .text_size(px(13.0))
+                                .font_weight(gpui::FontWeight::BOLD)
+                                .text_color(t.warning)
+                                .child(loc.t("preview.scanned_pdf_banner")),
                         )
                         .child(
                             div()
-                                .flex_1()
-                                .min_w_0()
-                                .text_size(px(12.0))
-                                .line_height(px(18.0))
-                                .text_color(t.text_primary)
-                                .child(styled),
-                        )
-                }))
-                .into_any_element()
+                                .text_size(px(11.5))
+                                .text_color(t.text_secondary)
+                                .child(loc.t("preview.scanned_pdf_hint")),
+                        ),
+                )
+                .into_any_element(),
+
+            PreviewContent::Text(data) => {
+                let scroll = preview.scroll_handle.clone();
+
+                div()
+                    .id("preview-text-scroll")
+                    .flex_1()
+                    .min_h_0()
+                    .overflow_y_scroll()
+                    .track_scroll(&scroll)
+                    .px(px(10.0))
+                    .py(px(8.0))
+                    .flex()
+                    .flex_col()
+                    .gap(px(1.0))
+                    .children(data.lines.iter().enumerate().map(|(idx, line)| {
+                        let is_active_line = data
+                            .match_line_indices
+                            .get(active_match)
+                            .is_some_and(|&mi| mi == idx);
+                        let styled = build_highlighted_styled_text(
+                            &line.text,
+                            &line.highlights,
+                            active_match,
+                            t,
+                        );
+                        div()
+                            .id(("pv-line", idx))
+                            .w_full()
+                            .px(px(6.0))
+                            .py(px(1.5))
+                            .rounded(px(3.0))
+                            .when(is_active_line, |el| el.bg(t.accent_soft))
+                            .flex()
+                            .items_start()
+                            .gap(px(8.0))
+                            .child(
+                                div()
+                                    .flex_shrink_0()
+                                    .w(px(32.0))
+                                    .text_size(px(10.5))
+                                    .text_color(t.text_muted)
+                                    .child(format!("{:>3}", line.line_no)),
+                            )
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .text_size(px(12.0))
+                                    .line_height(px(18.0))
+                                    .text_color(t.text_primary)
+                                    .child(styled),
+                            )
+                    }))
+                    .into_any_element()
+            }
         }
     };
 
+    let page_count = preview.pdf_page_count;
+    let cur_page = if page_count > 0 {
+        (preview.pdf_page_index + 1).min(page_count)
+    } else {
+        0
+    };
+    let can_prev = preview.pdf_page_index > 0;
+    let can_next = page_count > 0 && preview.pdf_page_index + 1 < page_count;
+
     div()
-        .w(px(400.0))
+        .w(px(RIGHT_PANE_WIDTH))
         .flex_shrink_0()
         .h_full()
         .bg(t.panel_bg)
@@ -470,13 +585,13 @@ pub fn render_preview_pane<V: 'static>(
             div()
                 .w_full()
                 .px(px(12.0))
-                .py(px(10.0))
+                .py(px(9.0))
                 .bg(t.bar_bg)
                 .border_b_1()
                 .border_color(t.border)
                 .flex()
                 .flex_col()
-                .gap(px(4.0))
+                .gap(px(3.0))
                 .child(
                     div()
                         .flex()
@@ -534,10 +649,11 @@ pub fn render_preview_pane<V: 'static>(
                 .border_color(t.border)
                 .flex()
                 .items_center()
-                .gap(px(6.0))
+                .gap(px(5.0))
                 .child(action_btn(
                     "pv-open",
                     loc.t("preview.open"),
+                    true,
                     true,
                     t,
                     cx.listener(move |this, _, window, cx| on_open(this, window, cx)),
@@ -546,6 +662,7 @@ pub fn render_preview_pane<V: 'static>(
                     "pv-explorer",
                     loc.t("preview.explorer"),
                     false,
+                    true,
                     t,
                     cx.listener(move |this, _, window, cx| on_explorer(this, window, cx)),
                 ))
@@ -553,12 +670,99 @@ pub fn render_preview_pane<V: 'static>(
                     "pv-copy",
                     loc.t("preview.copy_path"),
                     false,
+                    true,
                     t,
                     cx.listener(move |this, _, window, cx| on_copy_path(this, window, cx)),
                 )),
         )
-        // Match navigation bar (when hits exist)
-        .when(match_count > 0, |el| {
+        // PDF Preview Mode Tabs (Page Image / Text) + Page Navigation (P.x / N)
+        .when(is_pdf, |el| {
+            el.child(
+                div()
+                    .w_full()
+                    .px(px(10.0))
+                    .py(px(5.0))
+                    .bg(t.bar_bg)
+                    .border_b_1()
+                    .border_color(t.border)
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(6.0))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(4.0))
+                            .child(tab_btn(
+                                "pv-pdf-tab-image",
+                                loc.t("preview.tab_page_image"),
+                                preview.pdf_mode == PdfPreviewMode::PageImage,
+                                t,
+                                cx.listener(move |this, _, window, cx| {
+                                    on_pdf_mode(this, PdfPreviewMode::PageImage, window, cx);
+                                }),
+                            ))
+                            .child(tab_btn(
+                                "pv-pdf-tab-text",
+                                loc.t("preview.tab_text"),
+                                preview.pdf_mode == PdfPreviewMode::Text,
+                                t,
+                                cx.listener(move |this, _, window, cx| {
+                                    on_pdf_mode(this, PdfPreviewMode::Text, window, cx);
+                                }),
+                            )),
+                    )
+                    .when(show_pdf_image, |bar| {
+                        bar.child(
+                            div()
+                                .flex_shrink_0()
+                                .flex()
+                                .items_center()
+                                .gap(px(4.0))
+                                .child(action_btn(
+                                    "pv-pdf-prev",
+                                    loc.t("preview.pdf_prev_page"),
+                                    false,
+                                    can_prev,
+                                    t,
+                                    cx.listener(move |this, _, window, cx| {
+                                        if can_prev {
+                                            on_pdf_prev_page(this, window, cx);
+                                        }
+                                    }),
+                                ))
+                                .child(
+                                    div()
+                                        .flex_shrink_0()
+                                        .px(px(5.0))
+                                        .text_size(px(11.0))
+                                        .font_weight(gpui::FontWeight::SEMIBOLD)
+                                        .text_color(t.text_primary)
+                                        .child(if page_count > 0 {
+                                            format!("P.{cur_page} / {page_count}")
+                                        } else {
+                                            "P.- / -".to_string()
+                                        }),
+                                )
+                                .child(action_btn(
+                                    "pv-pdf-next",
+                                    loc.t("preview.pdf_next_page"),
+                                    false,
+                                    can_next,
+                                    t,
+                                    cx.listener(move |this, _, window, cx| {
+                                        if can_next {
+                                            on_pdf_next_page(this, window, cx);
+                                        }
+                                    }),
+                                )),
+                        )
+                    }),
+            )
+        })
+        // Match navigation bar (when viewing Text and hits exist)
+        .when(!show_pdf_image && match_count > 0, |el| {
             let current_display = (active_match + 1).min(match_count);
             el.child(
                 div()
@@ -591,6 +795,7 @@ pub fn render_preview_pane<V: 'static>(
                                 "pv-prev-hit",
                                 loc.t("preview.prev_hit"),
                                 false,
+                                true,
                                 t,
                                 cx.listener(move |this, _, window, cx| on_prev_hit(this, window, cx)),
                             ))
@@ -598,6 +803,7 @@ pub fn render_preview_pane<V: 'static>(
                                 "pv-next-hit",
                                 loc.t("preview.next_hit"),
                                 false,
+                                true,
                                 t,
                                 cx.listener(move |this, _, window, cx| on_next_hit(this, window, cx)),
                             )),
@@ -609,10 +815,117 @@ pub fn render_preview_pane<V: 'static>(
         .into_any_element()
 }
 
-fn action_btn(
+fn render_pdf_page_body(
+    preview: &PreviewState,
+    is_scanned: bool,
+    t: Theme,
+    loc: Localizer,
+) -> AnyElement {
+    div()
+        .flex_1()
+        .min_h_0()
+        .p(px(10.0))
+        .flex()
+        .flex_col()
+        .gap(px(8.0))
+        .when(is_scanned, |el| {
+            el.child(
+                div()
+                    .flex_shrink_0()
+                    .px(px(8.0))
+                    .py(px(4.0))
+                    .rounded(px(5.0))
+                    .bg(t.warning_bg)
+                    .border_1()
+                    .border_color(t.warning_border)
+                    .text_size(px(10.5))
+                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                    .text_color(t.warning)
+                    .child(loc.t("preview.scanned_pdf_badge")),
+            )
+        })
+        .child(if let Some(err) = &preview.pdf_page_error {
+            div()
+                .flex_1()
+                .p(px(12.0))
+                .rounded(px(7.0))
+                .bg(t.danger_bg)
+                .text_size(px(11.5))
+                .text_color(t.danger)
+                .child(err.clone())
+                .into_any_element()
+        } else if let Some(page_img) = &preview.pdf_page_image {
+            div()
+                .flex_1()
+                .min_h_0()
+                .flex()
+                .flex_col()
+                .gap(px(6.0))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_h(px(160.0))
+                        .w_full()
+                        .rounded(px(7.0))
+                        .bg(t.bg)
+                        .border_1()
+                        .border_color(t.border)
+                        .p(px(6.0))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .overflow_hidden()
+                        .child(
+                            img(page_img.render_image.clone())
+                                .w_full()
+                                .h_full()
+                                .object_fit(ObjectFit::Contain),
+                        ),
+                )
+                .child(
+                    div()
+                        .flex_shrink_0()
+                        .px(px(8.0))
+                        .py(px(4.0))
+                        .rounded(px(5.0))
+                        .bg(t.card_bg)
+                        .border_1()
+                        .border_color(t.border)
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .text_size(px(10.5))
+                        .text_color(t.text_secondary)
+                        .child(format!(
+                            "P.{} / {}",
+                            (preview.pdf_page_index + 1).min(page_img.page_count),
+                            page_img.page_count
+                        ))
+                        .child(if preview.pdf_page_loading {
+                            loc.t("preview.pdf_rendering").to_string()
+                        } else {
+                            format!("{} × {} px · PDFium", page_img.width, page_img.height)
+                        }),
+                )
+                .into_any_element()
+        } else {
+            div()
+                .flex_1()
+                .flex()
+                .items_center()
+                .justify_center()
+                .text_size(px(12.0))
+                .text_color(t.text_muted)
+                .child(loc.t("preview.pdf_rendering"))
+                .into_any_element()
+        })
+        .into_any_element()
+}
+
+fn tab_btn(
     id: &'static str,
     label: &'static str,
-    primary: bool,
+    active: bool,
     t: Theme,
     on_click: impl Fn(&gpui::ClickEvent, &mut gpui::Window, &mut gpui::App) + 'static,
 ) -> impl IntoElement {
@@ -620,20 +933,54 @@ fn action_btn(
         .id(id)
         .flex_shrink_0()
         .px(px(8.0))
-        .py(px(4.0))
+        .py(px(3.0))
         .rounded(px(5.0))
         .cursor(CursorStyle::PointingHand)
+        .bg(if active { t.accent_soft } else { t.card_bg })
+        .border_1()
+        .border_color(if active { t.accent_border } else { t.border })
+        .hover(move |s| s.bg(t.card_hover))
+        .text_size(px(11.0))
+        .font_weight(if active {
+            gpui::FontWeight::SEMIBOLD
+        } else {
+            gpui::FontWeight::NORMAL
+        })
+        .text_color(if active { t.accent } else { t.text_secondary })
+        .on_click(on_click)
+        .child(label)
+}
+
+fn action_btn(
+    id: &'static str,
+    label: &'static str,
+    primary: bool,
+    enabled: bool,
+    t: Theme,
+    on_click: impl Fn(&gpui::ClickEvent, &mut gpui::Window, &mut gpui::App) + 'static,
+) -> impl IntoElement {
+    div()
+        .id(id)
+        .flex_shrink_0()
+        .px(px(7.0))
+        .py(px(3.5))
+        .rounded(px(5.0))
         .bg(if primary { t.accent } else { t.card_bg })
         .border_1()
         .border_color(if primary { t.accent } else { t.border_subtle })
-        .hover(move |s| {
-            s.bg(if primary {
-                t.accent_hover
-            } else {
-                t.card_hover
-            })
+        .when(enabled, |el| {
+            el.cursor(CursorStyle::PointingHand)
+                .hover(move |s| {
+                    s.bg(if primary {
+                        t.accent_hover
+                    } else {
+                        t.card_hover
+                    })
+                })
+                .on_click(on_click)
         })
-        .text_size(px(11.0))
+        .when(!enabled, |el| el.opacity(0.4))
+        .text_size(px(10.5))
         .font_weight(if primary {
             gpui::FontWeight::SEMIBOLD
         } else {
@@ -644,7 +991,6 @@ fn action_btn(
         } else {
             t.text_primary
         })
-        .on_click(on_click)
         .child(label)
 }
 
@@ -701,13 +1047,15 @@ mod tests {
             "",
         )
         .unwrap();
-        let data = build_text_preview("1行目 電源回路\n2行目 テスト\n3行目 電源とノイズ対策", false, &q);
-        assert_eq!(data.lines.len(), 3);
-        assert_eq!(data.match_line_indices, vec![0, 2]);
+        let data =
+            build_text_preview("[P.1]\n1行目 テスト\n[P.2]\n2行目 電源回路\n3行目 電源とノイズ対策", false, &q);
+        assert_eq!(data.lines.len(), 5);
+        assert_eq!(data.match_line_indices, vec![3, 4]);
 
         let mut st = PreviewState::new();
         st.content = PreviewContent::Text(data);
         assert_eq!(st.match_count(), 2);
+        assert_eq!(st.first_match_pdf_page(), 1); // [P.2] -> 0-based index 1
         st.jump_match(1);
         assert_eq!(st.active_match, 1);
         st.jump_match(1);

@@ -20,11 +20,13 @@ offline = []
 async-channel = "2.5"
 chrono = { version = "0.4", features = ["serde"] }
 encoding_rs = "0.8"
+flate2 = "1"
 gpui = "0.3.0"
 gpui_platform = "0.3.0"
 ignore = "0.4"
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp", "bmp"] }
 lopdf = "0.48"
+pdfium-render = { version = "0.9", default-features = false, features = ["pdfium_7543", "image_latest", "thread_safe"] }
 raw-window-handle = "0.6"
 rayon = "1.12"
 regex = "1"
@@ -33,12 +35,14 @@ roxmltree = "0.21"
 rusqlite = { version = "0.35", features = ["bundled"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+sha2 = "0.10"
 smallvec = "1"
 unicode-segmentation = "1"
 zip = { version = "2", default-features = false, features = ["deflate"] }
 
 [target.'cfg(target_os = "windows")'.build-dependencies]
 embed-resource = "3"
+flate2 = "1"
 
 [dev-dependencies]
 tempfile = "3"

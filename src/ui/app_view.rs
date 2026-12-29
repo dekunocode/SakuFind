@@ -10,6 +10,7 @@ use gpui::{
 
 use crate::app_meta::{APP_NAME, APP_VERSION, COMPANY_NAME, IS_OFFLINE_BUILD};
 use crate::core::index_db::IndexDb;
+use crate::core::pdf_render::render_pdf_page_bgra;
 use crate::core::search::{
     SearchQuery, merge_hybrid_hits, parse_query, scan_filenames_parallel,
 };
@@ -26,13 +27,17 @@ use crate::ui::command_palette::{
     filter_items, keycap, render_command_palette,
 };
 use crate::ui::preview::{
-    PreviewContent, PreviewState, load_preview_blocking, render_preview_pane,
+    PdfPageImage, PdfPreviewMode, PreviewContent, PreviewState, bgra_to_render_image,
+    load_preview_blocking, render_preview_pane,
 };
 use crate::ui::text_input::{TextInput, TextInputEvent};
 use crate::ui::theme::{Theme, ThemeMode};
 use crate::win32;
 
+pub const LEFT_PANE_WIDTH: f32 = 228.0;
+pub const CENTER_PANE_MIN_WIDTH: f32 = 300.0;
 const MAX_RESULTS: usize = 400;
+const PDF_PREVIEW_MAX_DIM: u32 = 1000;
 
 actions!(
     sakufind_app,
@@ -47,6 +52,8 @@ actions!(
         CopySelectedPath,
         JumpNextMatch,
         JumpPrevMatch,
+        PdfPrevPage,
+        PdfNextPage,
         DismissOverlay,
     ]
 );
@@ -65,6 +72,8 @@ pub fn register_key_bindings(cx: &mut App) {
         KeyBinding::new("ctrl-c", CopySelectedPath, Some("SakuFindList")),
         KeyBinding::new("f3", JumpNextMatch, Some("SakuFindRoot")),
         KeyBinding::new("shift-f3", JumpPrevMatch, Some("SakuFindRoot")),
+        KeyBinding::new("pageup", PdfPrevPage, Some("SakuFindRoot")),
+        KeyBinding::new("pagedown", PdfNextPage, Some("SakuFindRoot")),
         KeyBinding::new("escape", DismissOverlay, Some("SakuFindRoot")),
     ]);
 }
@@ -129,6 +138,8 @@ pub struct SakuFindView {
     index_gen: u64,
     index_cancel: Arc<AtomicBool>,
     preview_gen: u64,
+    pdf_render_gen: u64,
+    pdf_render_cancel: Arc<AtomicBool>,
 
     settings_open: bool,
     is_dialog_open: bool,
@@ -290,6 +301,8 @@ impl SakuFindView {
             index_gen: 0,
             index_cancel: Arc::new(AtomicBool::new(false)),
             preview_gen: 0,
+            pdf_render_gen: 0,
+            pdf_render_cancel: Arc::new(AtomicBool::new(false)),
             settings_open: false,
             is_dialog_open: false,
             sendto_registered: sendto::is_registered(),
@@ -315,6 +328,7 @@ impl SakuFindView {
     pub fn shutdown_and_save(&mut self, width: f64, height: f64, maximized: bool) {
         self.search_cancel.store(true, Ordering::Relaxed);
         self.index_cancel.store(true, Ordering::Relaxed);
+        self.pdf_render_cancel.store(true, Ordering::Relaxed);
         self.settings.window_width = width;
         self.settings.window_height = height;
         self.settings.window_maximized = maximized;
@@ -497,6 +511,7 @@ impl SakuFindView {
         let cancel = Arc::new(AtomicBool::new(false));
         self.index_cancel = Arc::clone(&cancel);
         self.is_indexing = true;
+        self.preview.clear_pdf_cache();
         if notify_start {
             let msg = self.loc().t("toast.rescan_started");
             self.show_toast(msg, false, cx);
@@ -560,6 +575,7 @@ impl SakuFindView {
 
     fn clear_cache(&mut self, cx: &mut Context<Self>) {
         self.index_cancel.store(true, Ordering::Relaxed);
+        self.preview.clear_pdf_cache();
         let db_path = self.db_path.clone();
         let (tx, rx) = async_channel::bounded(1);
         let _ = std::thread::Builder::new()
@@ -751,23 +767,42 @@ impl SakuFindView {
 
     fn trigger_preview_load(&mut self, cx: &mut Context<Self>) {
         let Some(hit) = self.selected_hit().cloned() else {
+            self.pdf_render_cancel.store(true, Ordering::Relaxed);
             self.preview.path = None;
             self.preview.content = PreviewContent::Empty;
+            self.preview.pdf_page_image = None;
+            self.preview.pdf_page_count = 0;
+            self.preview.pdf_page_loading = false;
+            self.preview.pdf_page_error = None;
             return;
         };
 
         self.preview_gen += 1;
         let generation = self.preview_gen;
         let same_path = self.preview.path.as_ref() == Some(&hit.path);
+        let is_pdf = hit.kind == FileKind::Pdf;
         self.preview.path = Some(hit.path.clone());
         self.preview.active_match = 0;
+
         if !same_path {
+            self.pdf_render_cancel.store(true, Ordering::Relaxed);
             self.preview.content = PreviewContent::Loading;
             self.preview.scroll_handle.scroll_to_item(0);
+            self.preview.pdf_mode_user_override = false;
+            self.preview.pdf_page_index = 0;
+            self.preview.pdf_page_count = 0;
+            self.preview.pdf_page_image = None;
+            self.preview.pdf_page_loading = false;
+            self.preview.pdf_page_error = None;
+            if is_pdf && (!self.last_parsed_query.has_text_criteria() || hit.is_scanned_pdf) {
+                self.preview.pdf_mode = PdfPreviewMode::PageImage;
+                self.trigger_pdf_page_render(&hit.path, 0, cx);
+            }
         }
 
         let db_path = self.db_path.clone();
         let query = self.last_parsed_query.clone();
+        let hit_path = hit.path.clone();
         let (tx, rx) = async_channel::bounded(1);
 
         let _ = std::thread::Builder::new()
@@ -785,8 +820,144 @@ impl SakuFindView {
                     }
                     view.preview.content = content;
                     view.preview.active_match = 0;
+                    if is_pdf {
+                        let has_text_hits = view.preview.match_count() > 0;
+                        let is_scanned = view.preview.is_scanned_pdf();
+                        if !view.preview.pdf_mode_user_override {
+                            if is_scanned || !has_text_hits {
+                                view.preview.pdf_mode = PdfPreviewMode::PageImage;
+                                if view.preview.pdf_page_image.is_none()
+                                    && !view.preview.pdf_page_loading
+                                {
+                                    let page = view.preview.pdf_page_index;
+                                    view.trigger_pdf_page_render(&hit_path, page, cx);
+                                }
+                            } else {
+                                view.preview.pdf_mode = PdfPreviewMode::Text;
+                                view.preview.pdf_page_index = view.preview.first_match_pdf_page();
+                            }
+                        } else if view.preview.pdf_mode == PdfPreviewMode::PageImage
+                            && view.preview.pdf_page_image.is_none()
+                            && !view.preview.pdf_page_loading
+                        {
+                            let page = view.preview.pdf_page_index;
+                            view.trigger_pdf_page_render(&hit_path, page, cx);
+                        }
+                    }
                     if view.preview.match_count() > 0 {
                         view.preview.scroll_to_active_match();
+                    }
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
+    }
+
+    fn set_pdf_preview_mode(&mut self, mode: PdfPreviewMode, cx: &mut Context<Self>) {
+        self.preview.pdf_mode_user_override = true;
+        if self.preview.pdf_mode == mode {
+            return;
+        }
+        self.preview.pdf_mode = mode;
+        if mode == PdfPreviewMode::PageImage
+            && let Some(path) = self.preview.path.clone()
+        {
+            let page = self.preview.pdf_page_index;
+            if self.preview.pdf_page_image.is_none() && !self.preview.pdf_page_loading {
+                self.trigger_pdf_page_render(&path, page, cx);
+            }
+        }
+        cx.notify();
+    }
+
+    fn step_pdf_page(&mut self, delta: isize, cx: &mut Context<Self>) {
+        let Some(hit) = self.selected_hit() else {
+            return;
+        };
+        if hit.kind != FileKind::Pdf || self.preview.pdf_mode != PdfPreviewMode::PageImage {
+            return;
+        }
+        let count = self.preview.pdf_page_count;
+        if count <= 1 {
+            return;
+        }
+        let next = (self.preview.pdf_page_index as isize + delta)
+            .clamp(0, (count - 1) as isize) as usize;
+        if next == self.preview.pdf_page_index {
+            return;
+        }
+        let path = hit.path.clone();
+        self.preview.pdf_page_index = next;
+        self.trigger_pdf_page_render(&path, next, cx);
+        cx.notify();
+    }
+
+    fn trigger_pdf_page_render(
+        &mut self,
+        path: &Path,
+        page_index: usize,
+        cx: &mut Context<Self>,
+    ) {
+        self.pdf_render_cancel.store(true, Ordering::Relaxed);
+        self.pdf_render_gen += 1;
+        let generation = self.pdf_render_gen;
+
+        if let Some(cached) = self.preview.cache_get(path, page_index) {
+            self.preview.pdf_page_count = cached.page_count;
+            self.preview.pdf_page_index = page_index.min(cached.page_count.saturating_sub(1));
+            self.preview.pdf_page_image = Some(cached);
+            self.preview.pdf_page_loading = false;
+            self.preview.pdf_page_error = None;
+            cx.notify();
+            return;
+        }
+
+        let cancel = Arc::new(AtomicBool::new(false));
+        self.pdf_render_cancel = Arc::clone(&cancel);
+        self.preview.pdf_page_loading = true;
+        self.preview.pdf_page_error = None;
+        cx.notify();
+
+        let path_owned = path.to_path_buf();
+        let (tx, rx) = async_channel::bounded(1);
+        let _ = std::thread::Builder::new()
+            .name("sakufind-pdf-render".into())
+            .spawn(move || {
+                let res = render_pdf_page_bgra(&path_owned, page_index, PDF_PREVIEW_MAX_DIM, &cancel);
+                let _ = tx.send_blocking((path_owned, res));
+            });
+
+        cx.spawn(async move |this, cx| {
+            if let Ok((rendered_path, res)) = rx.recv().await {
+                let _ = this.update(cx, |view, cx| {
+                    if view.pdf_render_gen != generation {
+                        return;
+                    }
+                    view.preview.pdf_page_loading = false;
+                    match res {
+                        Ok(Some(page)) => {
+                            let img = PdfPageImage {
+                                render_image: bgra_to_render_image(
+                                    page.bgra,
+                                    page.width,
+                                    page.height,
+                                ),
+                                width: page.width,
+                                height: page.height,
+                                page_count: page.page_count,
+                            };
+                            view.preview.pdf_page_count = page.page_count;
+                            view.preview.pdf_page_index = page.page_index;
+                            view.preview
+                                .cache_put(rendered_path, page.page_index, img.clone());
+                            view.preview.pdf_page_image = Some(img);
+                            view.preview.pdf_page_error = None;
+                        }
+                        Ok(None) => {}
+                        Err(e) => {
+                            view.preview.pdf_page_error = Some(e);
+                        }
                     }
                     cx.notify();
                 });
@@ -1183,7 +1354,7 @@ impl SakuFindView {
 
         div()
             .id("left-pane-scroll")
-            .w(px(236.0))
+            .w(px(LEFT_PANE_WIDTH))
             .flex_shrink_0()
             .h_full()
             .bg(t.panel_bg)
@@ -1509,7 +1680,7 @@ impl SakuFindView {
 
         div()
             .flex_1()
-            .min_w(px(300.0))
+            .min_w(px(CENTER_PANE_MIN_WIDTH))
             .h_full()
             .bg(t.bg)
             .flex()
@@ -2264,6 +2435,9 @@ impl Render for SakuFindView {
                 this.preview.jump_match(1);
                 cx.notify();
             },
+            |this: &mut Self, mode, _, cx| this.set_pdf_preview_mode(mode, cx),
+            |this: &mut Self, _, cx| this.step_pdf_page(-1, cx),
+            |this: &mut Self, _, cx| this.step_pdf_page(1, cx),
             cx,
         );
 
@@ -2328,6 +2502,16 @@ impl Render for SakuFindView {
                 if !this.is_modal_blocking() {
                     this.preview.jump_match(-1);
                     cx.notify();
+                }
+            }))
+            .on_action(cx.listener(|this, _: &PdfPrevPage, _, cx| {
+                if !this.is_modal_blocking() {
+                    this.step_pdf_page(-1, cx);
+                }
+            }))
+            .on_action(cx.listener(|this, _: &PdfNextPage, _, cx| {
+                if !this.is_modal_blocking() {
+                    this.step_pdf_page(1, cx);
                 }
             }))
             .on_action(cx.listener(|this, _: &DismissOverlay, window, cx| {

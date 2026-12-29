@@ -55,17 +55,52 @@ fn write_sample_pdf(path: &Path) -> Result<(), String> {
         "Font" => dictionary! { "F1" => font_id },
     });
 
-    // Page 1: English + UTF-16BE Japanese lines
+    // Page 1: Blue banner + spec frame + English & UTF-16BE Japanese lines
     let p1_content = lopdf::content::Content {
         operations: vec![
+            // Header banner (sky blue)
+            lopdf::content::Operation::new("rg", vec![0.05.into(), 0.45.into(), 0.72.into()]),
+            lopdf::content::Operation::new("re", vec![36.into(), 740.into(), 523.into(), 66.into()]),
+            lopdf::content::Operation::new("f", vec![]),
+            // Page border & spec summary box
+            lopdf::content::Operation::new("RG", vec![0.75.into(), 0.80.into(), 0.86.into()]),
+            lopdf::content::Operation::new("w", vec![1.5.into()]),
+            lopdf::content::Operation::new("re", vec![36.into(), 48.into(), 523.into(), 676.into()]),
+            lopdf::content::Operation::new("S", vec![]),
+            lopdf::content::Operation::new("rg", vec![0.94.into(), 0.97.into(), 1.0.into()]),
+            lopdf::content::Operation::new("re", vec![54.into(), 560.into(), 487.into(), 92.into()]),
+            lopdf::content::Operation::new("f", vec![]),
+            // White header text
+            lopdf::content::Operation::new("rg", vec![1.0.into(), 1.0.into(), 1.0.into()]),
+            lopdf::content::Operation::new("BT", vec![]),
+            lopdf::content::Operation::new("Tf", vec!["F1".into(), 16.into()]),
+            lopdf::content::Operation::new("Td", vec![52.into(), 770.into()]),
+            lopdf::content::Operation::new(
+                "Tj",
+                vec![Object::string_literal("SakuFind Power Supply Design Spec - Page 1 / 2")],
+            ),
+            lopdf::content::Operation::new("ET", vec![]),
+            // Dark visible spec body (ASCII for Type1 Helvetica) + invisible UTF-16BE Japanese text layer (Tr 3)
+            lopdf::content::Operation::new("rg", vec![0.10.into(), 0.14.into(), 0.20.into()]),
             lopdf::content::Operation::new("BT", vec![]),
             lopdf::content::Operation::new("Tf", vec!["F1".into(), 12.into()]),
-            lopdf::content::Operation::new("Td", vec![50.into(), 760.into()]),
+            lopdf::content::Operation::new("Td", vec![66.into(), 625.into()]),
             lopdf::content::Operation::new(
                 "Tj",
                 vec![Object::string_literal("SakuFind Power Supply Design Specification v1.2")],
             ),
-            lopdf::content::Operation::new("Td", vec![0.into(), (-20).into()]),
+            lopdf::content::Operation::new("Td", vec![0.into(), (-22).into()]),
+            lopdf::content::Operation::new(
+                "Tj",
+                vec![Object::string_literal("Input: 24V DC  |  Output: 5.0V 3.0A  |  Ripple <= 30mV")],
+            ),
+            lopdf::content::Operation::new("Td", vec![0.into(), (-28).into()]),
+            lopdf::content::Operation::new(
+                "Tj",
+                vec![Object::string_literal("Chapter 1: DC-DC Buck Converter & OCP (3.5A Limit)")],
+            ),
+            lopdf::content::Operation::new("Tr", vec![3.into()]),
+            lopdf::content::Operation::new("Td", vec![0.into(), (-24).into()]),
             lopdf::content::Operation::new(
                 "Tj",
                 vec![Object::String(
@@ -81,6 +116,7 @@ fn write_sample_pdf(path: &Path) -> Result<(), String> {
                     lopdf::StringFormat::Hexadecimal,
                 )],
             ),
+            lopdf::content::Operation::new("Tr", vec![0.into()]),
             lopdf::content::Operation::new("ET", vec![]),
         ],
     };
@@ -96,12 +132,48 @@ fn write_sample_pdf(path: &Path) -> Result<(), String> {
         "MediaBox" => vec![0.into(), 0.into(), 595.into(), 842.into()],
     });
 
-    // Page 2: Noise & EMC checklist
+    // Page 2: Emerald header banner + EMC checklist
     let p2_content = lopdf::content::Content {
         operations: vec![
+            lopdf::content::Operation::new("rg", vec![0.04.into(), 0.56.into(), 0.42.into()]),
+            lopdf::content::Operation::new("re", vec![36.into(), 740.into(), 523.into(), 66.into()]),
+            lopdf::content::Operation::new("f", vec![]),
+            lopdf::content::Operation::new("RG", vec![0.75.into(), 0.85.into(), 0.80.into()]),
+            lopdf::content::Operation::new("w", vec![1.5.into()]),
+            lopdf::content::Operation::new("re", vec![36.into(), 48.into(), 523.into(), 676.into()]),
+            lopdf::content::Operation::new("S", vec![]),
+            lopdf::content::Operation::new("rg", vec![0.93.into(), 0.99.into(), 0.96.into()]),
+            lopdf::content::Operation::new("re", vec![54.into(), 560.into(), 487.into(), 92.into()]),
+            lopdf::content::Operation::new("f", vec![]),
+            lopdf::content::Operation::new("rg", vec![1.0.into(), 1.0.into(), 1.0.into()]),
+            lopdf::content::Operation::new("BT", vec![]),
+            lopdf::content::Operation::new("Tf", vec!["F1".into(), 16.into()]),
+            lopdf::content::Operation::new("Td", vec![52.into(), 770.into()]),
+            lopdf::content::Operation::new(
+                "Tj",
+                vec![Object::string_literal("EMC & Noise Mitigation Checklist - Page 2 / 2")],
+            ),
+            lopdf::content::Operation::new("ET", vec![]),
+            lopdf::content::Operation::new("rg", vec![0.10.into(), 0.14.into(), 0.20.into()]),
             lopdf::content::Operation::new("BT", vec![]),
             lopdf::content::Operation::new("Tf", vec!["F1".into(), 12.into()]),
-            lopdf::content::Operation::new("Td", vec![50.into(), 760.into()]),
+            lopdf::content::Operation::new("Td", vec![66.into(), 625.into()]),
+            lopdf::content::Operation::new(
+                "Tj",
+                vec![Object::string_literal("1. Keep solid GND reference plane under DC-DC switcher")],
+            ),
+            lopdf::content::Operation::new("Td", vec![0.into(), (-22).into()]),
+            lopdf::content::Operation::new(
+                "Tj",
+                vec![Object::string_literal("2. Place common-mode choke & 100uF low-ESR cap at input")],
+            ),
+            lopdf::content::Operation::new("Td", vec![0.into(), (-28).into()]),
+            lopdf::content::Operation::new(
+                "Tj",
+                vec![Object::string_literal("3. Verify CISPR Class B radiated emissions at full 3A load")],
+            ),
+            lopdf::content::Operation::new("Tr", vec![3.into()]),
+            lopdf::content::Operation::new("Td", vec![0.into(), (-24).into()]),
             lopdf::content::Operation::new(
                 "Tj",
                 vec![Object::String(
@@ -117,6 +189,7 @@ fn write_sample_pdf(path: &Path) -> Result<(), String> {
                     lopdf::StringFormat::Hexadecimal,
                 )],
             ),
+            lopdf::content::Operation::new("Tr", vec![0.into()]),
             lopdf::content::Operation::new("ET", vec![]),
         ],
     };
@@ -149,14 +222,38 @@ fn write_sample_pdf(path: &Path) -> Result<(), String> {
     Ok(())
 }
 
-/// Generates a minimal PDF with graphics-only content (no text layer) to demonstrate
-/// the "スキャンPDF（テキストなし）" detection banner.
+/// Generates a vector-drawing PDF with NO text operators to demonstrate
+/// scanned-PDF detection + instant PDFium page-image rendering.
 fn write_scanned_pdf(path: &Path) -> Result<(), String> {
     let mut doc = lopdf::Document::with_version("1.5");
     let pages_id = doc.new_object_id();
+    let drawing = concat!(
+        // Outer drawing frame & inner border
+        "0.12 0.25 0.45 RG 2.2 w 36 36 523 770 re S ",
+        "0.60 0.70 0.82 RG 0.8 w 44 44 507 754 re S ",
+        // Subtle schematic grid
+        "0.90 0.93 0.97 RG 0.5 w ",
+        "44 200 m 551 200 l S 44 400 m 551 400 l S 44 600 m 551 600 l S ",
+        "200 44 m 200 798 l S 400 44 m 400 798 l S ",
+        // PCB block diagram shapes (blue, cyan, emerald, amber)
+        "0.18 0.36 0.76 rg 0.08 0.20 0.55 RG 2 w 80 500 130 110 re B ",
+        "0.05 0.52 0.68 rg 0.02 0.35 0.48 RG 2 w 255 485 150 140 re B ",
+        "0.08 0.56 0.40 rg 0.04 0.38 0.26 RG 2 w 440 545 85 80 re B ",
+        "0.82 0.48 0.08 rg 0.58 0.32 0.04 RG 2 w 440 445 85 75 re B ",
+        // Signal traces connecting blocks
+        "0.05 0.45 0.75 RG 3 w 210 555 m 255 555 l S ",
+        "0.08 0.56 0.40 RG 3 w 405 585 m 440 585 l S ",
+        "0.82 0.48 0.08 RG 3 w 405 485 m 440 485 l S ",
+        // Lower mechanical outline + dimension ticks
+        "0.22 0.28 0.38 RG 1.8 w 90 230 410 150 re S ",
+        "0.22 0.28 0.38 RG 1.0 w 115 255 110 100 re S 260 255 110 100 re S 400 255 75 100 re S ",
+        // Title block bottom-right
+        "0.95 0.97 0.99 rg 0.15 0.25 0.42 RG 1.4 w 330 44 221 96 re B ",
+        "330 76 m 551 76 l S 330 108 m 551 108 l S 420 44 m 420 140 l S"
+    );
     let content_stream = doc.add_object(Stream::new(
         Dictionary::new(),
-        b"0.2 0.4 0.8 RG 2 w 60 60 475 720 re S".to_vec(),
+        drawing.as_bytes().to_vec(),
     ));
     let page_id = doc.add_object(dictionary! {
         "Type" => "Page",
