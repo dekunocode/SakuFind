@@ -19,24 +19,31 @@ English | [日本語](README.ja.md) | [简体中文](README.zh-CN.md)
 
 ## Key Features
 
-- **Hybrid Search Engine (Non-Blocking & Cancellable)**:
-  - **Fast Parallel Filename Scan** (`ignore::WalkBuilder`): instant results with space-separated `AND`, `"quoted phrases"`, `-exclude`, `ext:pdf,rs`, optional regex (`.*`), modified-date / file-size filters, and `.gitignore` toggle.
-  - **Local SQLite FTS5 Content Cache** (`rusqlite` bundled FTS5 `trigram` + automatic short-token fallback for 1–2 char CJK/ASCII terms): detects changes via `path + mtime + size` and extracts only new/updated files in parallel with `rayon`.
+- **High-Speed Search Engine (v0.2.0 — Non-Blocking & Cancellable)**:
+  - **In-Memory SoA Filename Index**: scans and filters 100,000 entries in ~**0.3 ms** (~15 MB footprint) with real-time incremental updates via **`notify`** (`ReadDirectoryChangesW`).
+  - **Extended Query Syntax & Chips**: space-separated `AND`, `OR` / `|`, `"quoted phrases"`, `-exclude`, `ext:pdf,rs`, `path:` / `dir:`, `size:` (e.g. `size:>10mb`), `modified:` (e.g. `modified:7d`, `today`, `>YYYY-MM-DD`), case-sensitive toggle (`Aa`), optional regex (`.*`), `.gitignore` toggle, and live syntax chips.
+  - **`RoaringBitmap` Japanese 1–2 Char Content Inverted Index**: narrows 10,000+ documents in ~**0.4 ms** for short CJK/ASCII queries, paired with **external-content SQLite FTS5 v2** (`bm25()` ranking & `snippet()` extraction) and resident DB workers.
+  - **Safe Local-Only Extraction**: skips OneDrive Files On-Demand cloud-only placeholders automatically without triggering downloads; extracts only changed files (`path + mtime + size`) in parallel with `rayon`.
 - **Multi-Format Extraction & Preview (Single `.exe`, No External Runtime)**:
-  - **PDF**: Pure-Rust text layer extraction with `[P.N]` page markers, automatic scanned-PDF detection, and **PDF page image preview** (embedded zlib-compressed `pdfium.dll`) with `Page Image / Text` tabs and `P.x / N` paging (`PageUp` / `PageDown`).
+  - **PDF**: Pure-Rust `lopdf` text layer extraction with `[P.N]` page markers, automatic **PDFium text-extraction fallback** (when `lopdf` fails/garbles CID text) & PDF cache, scanned-PDF detection, and **PDF page image preview** (embedded zlib-compressed `pdfium.dll`) with `Page Image / Text` tabs, `P.x / N` paging (`PageUp` / `PageDown`), and touchpad pinch (`on_pinch`) / `Ctrl+Scroll` / `Ctrl+=`/`-`/`0` zoom.
   - **Office (`.docx` / `.xlsx` / `.pptx`)**: Pure-Rust ZIP + XML extraction with `[SheetName]` and `[Slide N]` section snippets.
-  - **Text & Code**: Auto-detects UTF-8, UTF-16 BOM, Shift-JIS, and EUC-JP; skips binary blobs safely.
+  - **Text & Code**: Auto-detects UTF-8, UTF-16 BOM, Shift-JIS, and EUC-JP; skips binary blobs safely; **500+ line match-window preview** keeps huge files snappy.
   - **Images**: Filename/path search with instant right-pane thumbnail & pixel dimension metadata.
 - **3-Pane Keyboard-First UX (`1200×720` Laptop-Friendly Default)**:
-  - `Ctrl+L` / `Ctrl+F`: Focus search bar
-  - `↑` / `↓`: Navigate results with instant right-pane preview
+  - **Visual Polish & Productivity**: highlighted matches in both result filenames & snippets, resizable 3-pane splitters & collapsible right preview pane (`Ctrl+B`), detailed indexing progress bar, sort switcher, search history & folder presets, rich context menu (open terminal, `code -g`, copy path/snippet, etc.), and unified `◀ / ▶ (F3)` match jump UI.
+  - `Ctrl+L` / `Ctrl+F`: Focus search bar · `↑` / `↓`: Navigate results with instant preview
   - `F3` / `Shift+F3`: Jump to next/previous highlighted match in preview
-  - `PageUp` / `PageDown`: Flip pages in PDF page image preview
-  - `Enter`: Open with default app · `Ctrl+E`: Reveal in Explorer · `Ctrl+Shift+C` / `Ctrl+C`: Copy full path
+  - `PageUp` / `PageDown`: Flip pages · `Ctrl+=` / `Ctrl+-` / `Ctrl+0` / `Ctrl+Scroll` / Pinch: Zoom PDF preview
+  - `Ctrl+B`: Toggle right preview pane · `Enter`: Open with default app · `Ctrl+E`: Reveal in Explorer · `Ctrl+Shift+C` / `Ctrl+C`: Copy full path
   - `Ctrl+K`: Command Palette · 3-second interactive Sample Workspace · Explorer **Send To** 1-click integration · JA / EN & Dark / Light themes
 - **Auto-Update with SHA-256 Verification**:
   - Checks GitHub Releases once daily in the background (toggleable in Settings) and supports one-click SHA-256 verified self-update.
   - `--features offline` compiles out all networking/updater code for air-gapped environments.
+
+## What's New in v0.2.0
+
+- **Search Engine Overhaul**: In-memory SoA filename index (~0.3 ms / 15 MB at 100k files), `RoaringBitmap` 1–2 char Japanese/ASCII content inverted index (~0.4 ms at 10k docs), `notify` realtime file watcher, external-content FTS5 v2 with `bm25()`/`snippet()`, OneDrive cloud-file protection, and PDFium text-extraction fallback + PDF caching.
+- **UI/UX Upgrades**: Filename & snippet match highlighting, extended query syntax (`OR`/`|`, `path:`/`dir:`, `size:`, `modified:`, `Aa`) with syntax chips, resizable 3-pane splitters & right-pane collapse (`Ctrl+B`), detailed indexing progress bar, sort switcher, expanded right-click menu (terminal / `code -g`), search history & folder presets, 500+ line match-window preview, PDF touchpad pinch / `Ctrl+Scroll` / `Ctrl+=`/`-`/`0` zoom, and unified `◀ / ▶ (F3)` jump UI.
 
 ## Build & Test
 
