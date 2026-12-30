@@ -1,3 +1,4 @@
+use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -5,18 +6,17 @@ use std::time::Duration;
 
 use gpui::{
     App, ClipboardItem, Context, CursorStyle, Entity, ExternalPaths, FocusHandle, Focusable,
-    KeyBinding, MouseButton, ScrollHandle, Subscription, Window, actions, div, prelude::*, px,
+    KeyBinding, MouseButton, ScrollStrategy, Subscription, UniformListScrollHandle, Window,
+    actions, div, prelude::*, px, uniform_list,
 };
 
 use crate::app_meta::{APP_VERSION, COMPANY_NAME, IS_OFFLINE_BUILD, display_name};
-use crate::core::index_db::IndexDb;
+use crate::core::index_db::{DbService, SearchBatch};
 use crate::core::pdf_render::render_pdf_page_bgra;
-use crate::core::search::{
-    SearchQuery, merge_hybrid_hits, parse_query, scan_filenames_parallel,
-};
+use crate::core::search::{SearchQuery, parse_query};
 use crate::core::types::{
-    DateFilter, FileKind, HitSource, IndexStats, SearchHit, SearchScope, SizeFilter, format_mtime,
-    format_size, normalize_path_key,
+    DateFilter, FileKind, HitSource, IndexStats, SearchHit, SearchScope, SizeFilter, format_size,
+    normalize_path_key,
 };
 use crate::i18n::Localizer;
 use crate::sample_workspace::ensure_sample_workspace;
@@ -40,6 +40,10 @@ pub const LEFT_PANE_WIDTH: f32 = 228.0;
 pub const CENTER_PANE_MIN_WIDTH: f32 = 300.0;
 const MAX_RESULTS: usize = 400;
 const PDF_PREVIEW_MAX_DIM: u32 = 1000;
+const SEARCH_DEBOUNCE_MS: u64 = 50;
+const PREVIEW_DEBOUNCE_MS: u64 = 65;
+const RESULT_ROW_HEIGHT_COMPACT: f32 = 54.0;
+const RESULT_ROW_HEIGHT_WITH_SNIPPET: f32 = 78.0;
 
 actions!(
     app_actions,
@@ -65,6 +69,7 @@ pub fn register_key_bindings(cx: &mut App) {
         KeyBinding::new("ctrl-k", ToggleCommandPalette, Some("AppRoot")),
         KeyBinding::new("ctrl-l", FocusSearch, Some("AppRoot")),
         KeyBinding::new("ctrl-f", FocusSearch, Some("AppRoot")),
+        KeyBinding::new("/", FocusSearch, Some("AppRoot && !AppTextInput")),
         KeyBinding::new("ctrl-o", AddFolderAction, Some("AppRoot")),
         KeyBinding::new("up", SelectPrevResult, Some("AppRoot")),
         KeyBinding::new("down", SelectNextResult, Some("AppRoot")),
@@ -116,17 +121,13 @@ struct Toast {
     seq: u64,
 }
 
-enum SearchBatch {
-    Filename(Vec<SearchHit>),
-    Final(Vec<SearchHit>),
-}
-
 pub struct MainView {
     focus_handle: FocusHandle,
     list_focus_handle: FocusHandle,
     settings: AppSettings,
     theme: Theme,
     db_path: PathBuf,
+    db_service: DbService,
 
     search_input: Entity<TextInput>,
     ext_input: Entity<TextInput>,
@@ -140,10 +141,11 @@ pub struct MainView {
     use_regex: bool,
     query_error: Option<String>,
     last_parsed_query: SearchQuery,
+    query_rev: u64,
 
     results: Vec<SearchHit>,
     selected_index: usize,
-    results_scroll: ScrollHandle,
+    results_scroll: UniformListScrollHandle,
     preview: PreviewState,
 
     is_searching: bool,
@@ -154,6 +156,8 @@ pub struct MainView {
     index_gen: u64,
     index_cancel: Arc<AtomicBool>,
     preview_gen: u64,
+    preview_cancel: Arc<AtomicBool>,
+    preview_loaded_key: Option<(PathBuf, u64)>,
     pdf_render_gen: u64,
     pdf_render_cancel: Arc<AtomicBool>,
 
@@ -236,7 +240,7 @@ impl MainView {
 
         let sub_search =
             cx.subscribe_in(&search_input, window, |this, _, event, window, cx| match event {
-                TextInputEvent::Changed => this.trigger_search(cx),
+                TextInputEvent::Changed => this.trigger_search_debounced(cx),
                 TextInputEvent::Submit => this.open_selected_file(cx),
                 TextInputEvent::Escape => {
                     if !this.search_input.read(cx).text().is_empty() {
@@ -249,10 +253,10 @@ impl MainView {
                 }
             });
 
-        let sub_ext = cx.subscribe_in(&ext_input, window, |this, _, event, _, cx| {
-            if matches!(event, TextInputEvent::Changed | TextInputEvent::Submit) {
-                this.trigger_search(cx);
-            }
+        let sub_ext = cx.subscribe_in(&ext_input, window, |this, _, event, _, cx| match event {
+            TextInputEvent::Changed => this.trigger_search_debounced(cx),
+            TextInputEvent::Submit => this.trigger_search(cx),
+            TextInputEvent::Escape => {}
         });
 
         let sub_palette = cx.subscribe_in(
@@ -283,9 +287,8 @@ impl MainView {
             },
         );
 
-        let initial_stats = IndexDb::open(&db_path)
-            .map(|db| db.stats())
-            .unwrap_or_default();
+        // Spawn resident DB workers asynchronously so UI startup is never blocked on SQLite I/O.
+        let db_service = DbService::spawn(db_path.clone());
         let initial_query = parse_query(
             "",
             false,
@@ -303,6 +306,7 @@ impl MainView {
             settings,
             theme,
             db_path,
+            db_service,
             search_input,
             ext_input,
             palette,
@@ -314,18 +318,21 @@ impl MainView {
             use_regex: false,
             query_error: None,
             last_parsed_query: initial_query,
+            query_rev: 0,
             results: Vec::new(),
             selected_index: 0,
-            results_scroll: ScrollHandle::new(),
+            results_scroll: UniformListScrollHandle::new(),
             preview: PreviewState::new(),
             is_searching: false,
             is_indexing: false,
-            index_stats: initial_stats,
+            index_stats: IndexStats::default(),
             search_gen: 0,
             search_cancel: Arc::new(AtomicBool::new(false)),
             index_gen: 0,
             index_cancel: Arc::new(AtomicBool::new(false)),
             preview_gen: 0,
+            preview_cancel: Arc::new(AtomicBool::new(false)),
+            preview_loaded_key: None,
             pdf_render_gen: 0,
             pdf_render_cancel: Arc::new(AtomicBool::new(false)),
             settings_open: false,
@@ -345,6 +352,18 @@ impl MainView {
 
         let search_fh = view.search_input.read(cx).focus_handle(cx);
         window.focus(&search_fh, cx);
+
+        // Fetch initial cache stats asynchronously once DB init/migration completes
+        let stats_rx = view.db_service.fetch_stats();
+        cx.spawn(async move |this, cx| {
+            if let Ok(stats) = stats_rx.recv().await {
+                let _ = this.update(cx, |view, cx| {
+                    view.index_stats = stats;
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
 
         if !view.settings.enabled_roots().is_empty() {
             view.trigger_index_sync(false, cx);
@@ -370,7 +389,9 @@ impl MainView {
     pub fn shutdown_and_save(&mut self, width: f64, height: f64, maximized: bool) {
         self.search_cancel.store(true, Ordering::Relaxed);
         self.index_cancel.store(true, Ordering::Relaxed);
+        self.preview_cancel.store(true, Ordering::Relaxed);
         self.pdf_render_cancel.store(true, Ordering::Relaxed);
+        self.db_service.shutdown();
         self.settings.window_width = width;
         self.settings.window_height = height;
         self.settings.window_maximized = maximized;
@@ -484,20 +505,7 @@ impl MainView {
         }
         let removed = self.settings.folders.remove(idx);
         self.persist_settings();
-        let db_path = self.db_path.clone();
-        let root_path = removed.path;
-        let (tx, rx) = async_channel::bounded(1);
-        let _ = std::thread::Builder::new()
-            .name("doc-rm-root".into())
-            .spawn(move || {
-                let stats = IndexDb::open(&db_path)
-                    .map(|mut db| {
-                        let _ = db.remove_root(&root_path);
-                        db.stats()
-                    })
-                    .unwrap_or_default();
-                let _ = tx.send_blocking(stats);
-            });
+        let rx = self.db_service.remove_root(removed.path);
         cx.spawn(async move |this, cx| {
             if let Ok(stats) = rx.recv().await {
                 let _ = this.update(cx, |view, cx| {
@@ -560,29 +568,10 @@ impl MainView {
         }
         cx.notify();
 
-        let db_path = self.db_path.clone();
         let respect_gitignore = self.settings.respect_gitignore;
-        let (tx, rx) = async_channel::bounded(1);
-
-        let _ = std::thread::Builder::new()
-            .name("doc-index".into())
-            .spawn(move || {
-                let result = IndexDb::open(&db_path).map(|mut db| {
-                    let mut total_extracted = 0usize;
-                    let mut total_scanned = 0usize;
-                    for root in &roots {
-                        if cancel.load(Ordering::Relaxed) {
-                            break;
-                        }
-                        if let Ok(summary) = db.sync_folder(root, respect_gitignore, &cancel) {
-                            total_extracted += summary.extracted;
-                            total_scanned += summary.scanned;
-                        }
-                    }
-                    (db.stats(), total_scanned, total_extracted)
-                });
-                let _ = tx.send_blocking(result);
-            });
+        let rx = self
+            .db_service
+            .start_sync_folders(roots, respect_gitignore, cancel);
 
         cx.spawn(async move |this, cx| {
             if let Ok(res) = rx.recv().await {
@@ -602,7 +591,10 @@ impl MainView {
                                     cx,
                                 );
                             }
-                            view.trigger_search(cx);
+                            if extracted > 0 || notify_start {
+                                view.preview_loaded_key = None;
+                                view.trigger_search(cx);
+                            }
                         }
                         Err(e) => {
                             view.show_toast(e, true, cx);
@@ -618,17 +610,8 @@ impl MainView {
     fn clear_cache(&mut self, cx: &mut Context<Self>) {
         self.index_cancel.store(true, Ordering::Relaxed);
         self.preview.clear_pdf_cache();
-        let db_path = self.db_path.clone();
-        let (tx, rx) = async_channel::bounded(1);
-        let _ = std::thread::Builder::new()
-            .name("doc-clear".into())
-            .spawn(move || {
-                let res = IndexDb::open(&db_path).and_then(|mut db| {
-                    db.clear_all()?;
-                    Ok(db.stats())
-                });
-                let _ = tx.send_blocking(res);
-            });
+        self.preview_loaded_key = None;
+        let rx = self.db_service.clear_all();
 
         cx.spawn(async move |this, cx| {
             if let Ok(res) = rx.recv().await {
@@ -650,6 +633,14 @@ impl MainView {
     }
 
     fn trigger_search(&mut self, cx: &mut Context<Self>) {
+        self.schedule_search(0, cx);
+    }
+
+    fn trigger_search_debounced(&mut self, cx: &mut Context<Self>) {
+        self.schedule_search(SEARCH_DEBOUNCE_MS, cx);
+    }
+
+    fn schedule_search(&mut self, debounce_ms: u64, cx: &mut Context<Self>) {
         self.search_cancel.store(true, Ordering::Relaxed);
         self.search_gen += 1;
         let generation = self.search_gen;
@@ -660,8 +651,39 @@ impl MainView {
             self.selected_index = 0;
             self.is_searching = false;
             self.query_error = None;
+            self.preview_cancel.store(true, Ordering::Relaxed);
+            self.preview_loaded_key = None;
             self.preview.path = None;
             self.preview.content = PreviewContent::Empty;
+            cx.notify();
+            return;
+        }
+
+        if debounce_ms == 0 {
+            self.execute_search(generation, cx);
+            return;
+        }
+
+        self.is_searching = true;
+        cx.notify();
+
+        cx.spawn(async move |this, cx| {
+            cx.background_executor()
+                .timer(Duration::from_millis(debounce_ms))
+                .await;
+            let _ = this.update(cx, |view, cx| {
+                if view.search_gen == generation {
+                    view.execute_search(generation, cx);
+                }
+            });
+        })
+        .detach();
+    }
+
+    fn execute_search(&mut self, generation: u64, cx: &mut Context<Self>) {
+        let roots = self.settings.enabled_roots();
+        if roots.is_empty() {
+            self.is_searching = false;
             cx.notify();
             return;
         }
@@ -689,6 +711,7 @@ impl MainView {
             }
         };
         self.last_parsed_query = parsed.clone();
+        self.query_rev += 1;
 
         let cancel = Arc::new(AtomicBool::new(false));
         self.search_cancel = Arc::clone(&cancel);
@@ -696,45 +719,13 @@ impl MainView {
         cx.notify();
 
         let respect_gitignore = self.settings.respect_gitignore;
-        let db_path = self.db_path.clone();
-        let (tx, rx) = async_channel::unbounded();
-
-        let _ = std::thread::Builder::new()
-            .name("doc-search".into())
-            .spawn(move || {
-                let filename_hits = if parsed.scope != SearchScope::Content {
-                    scan_filenames_parallel(&roots, &parsed, respect_gitignore, &cancel, MAX_RESULTS)
-                } else {
-                    Vec::new()
-                };
-
-                if cancel.load(Ordering::Relaxed) {
-                    return;
-                }
-
-                let needs_content =
-                    parsed.scope != SearchScope::Filename && parsed.has_text_criteria();
-                if !needs_content {
-                    let _ = tx.send_blocking(SearchBatch::Final(filename_hits));
-                    return;
-                }
-
-                // Stream fast filename hits immediately while FTS5 content search runs
-                if !filename_hits.is_empty() {
-                    let _ = tx.send_blocking(SearchBatch::Filename(filename_hits.clone()));
-                }
-
-                let content_hits = IndexDb::open(&db_path)
-                    .and_then(|db| db.search_content(&roots, &parsed, &cancel, MAX_RESULTS))
-                    .unwrap_or_default();
-
-                if cancel.load(Ordering::Relaxed) {
-                    return;
-                }
-
-                let merged = merge_hybrid_hits(filename_hits, content_hits, MAX_RESULTS);
-                let _ = tx.send_blocking(SearchBatch::Final(merged));
-            });
+        let rx = self.db_service.start_hybrid_search(
+            roots,
+            parsed,
+            respect_gitignore,
+            cancel,
+            MAX_RESULTS,
+        );
 
         cx.spawn(async move |this, cx| {
             while let Ok(batch) = rx.recv().await {
@@ -772,13 +763,18 @@ impl MainView {
         }
         if self.results.is_empty() {
             self.selected_index = 0;
+            self.preview_cancel.store(true, Ordering::Relaxed);
+            self.preview_loaded_key = None;
             self.preview.path = None;
             self.preview.content = PreviewContent::Empty;
         } else {
             self.selected_index = prev_path
                 .and_then(|pp| self.results.iter().position(|h| h.path == pp))
                 .unwrap_or(0);
-            self.trigger_preview_load(cx);
+            // Debounce preview on streaming Filename batch; deduplication via preview_loaded_key
+            // prevents redundant preview reloads when Final batch keeps the same top selection.
+            let debounce = if is_final { 0 } else { PREVIEW_DEBOUNCE_MS };
+            self.trigger_preview_load(debounce, cx);
         }
         cx.notify();
     }
@@ -787,14 +783,15 @@ impl MainView {
         self.results.get(self.selected_index)
     }
 
-    fn select_index(&mut self, idx: usize, cx: &mut Context<Self>) {
+    fn select_index(&mut self, idx: usize, debounce_preview_ms: u64, cx: &mut Context<Self>) {
         if self.results.is_empty() {
             return;
         }
         let clamped = idx.min(self.results.len() - 1);
         self.selected_index = clamped;
-        self.results_scroll.scroll_to_item(clamped);
-        self.trigger_preview_load(cx);
+        self.results_scroll
+            .scroll_to_item(clamped, ScrollStrategy::Nearest);
+        self.trigger_preview_load(debounce_preview_ms, cx);
         cx.notify();
     }
 
@@ -804,12 +801,14 @@ impl MainView {
         }
         let cur = self.selected_index.min(self.results.len() - 1) as isize;
         let next = (cur + delta).rem_euclid(self.results.len() as isize) as usize;
-        self.select_index(next, cx);
+        self.select_index(next, PREVIEW_DEBOUNCE_MS, cx);
     }
 
-    fn trigger_preview_load(&mut self, cx: &mut Context<Self>) {
+    fn trigger_preview_load(&mut self, debounce_ms: u64, cx: &mut Context<Self>) {
         let Some(hit) = self.selected_hit().cloned() else {
+            self.preview_cancel.store(true, Ordering::Relaxed);
             self.pdf_render_cancel.store(true, Ordering::Relaxed);
+            self.preview_loaded_key = None;
             self.preview.path = None;
             self.preview.content = PreviewContent::Empty;
             self.preview.pdf_page_image = None;
@@ -819,8 +818,18 @@ impl MainView {
             return;
         };
 
+        let load_key = (hit.path.clone(), self.query_rev);
+        if self.preview_loaded_key.as_ref() == Some(&load_key) {
+            return;
+        }
+
+        self.preview_cancel.store(true, Ordering::Relaxed);
         self.preview_gen += 1;
         let generation = self.preview_gen;
+        let cancel = Arc::new(AtomicBool::new(false));
+        self.preview_cancel = Arc::clone(&cancel);
+        self.preview_loaded_key = Some(load_key);
+
         let same_path = self.preview.path.as_ref() == Some(&hit.path);
         let is_pdf = hit.kind == FileKind::Pdf;
         self.preview.path = Some(hit.path.clone());
@@ -829,7 +838,9 @@ impl MainView {
         if !same_path {
             self.pdf_render_cancel.store(true, Ordering::Relaxed);
             self.preview.content = PreviewContent::Loading;
-            self.preview.scroll_handle.scroll_to_item(0);
+            self.preview
+                .scroll_handle
+                .scroll_to_item_strict(0, ScrollStrategy::Top);
             self.preview.pdf_mode_user_override = false;
             self.preview.pdf_page_index = 0;
             self.preview.pdf_page_count = 0;
@@ -842,56 +853,81 @@ impl MainView {
             }
         }
 
-        let db_path = self.db_path.clone();
+        let db_service = self.db_service.clone();
         let query = self.last_parsed_query.clone();
         let hit_path = hit.path.clone();
-        let (tx, rx) = async_channel::bounded(1);
-
-        let _ = std::thread::Builder::new()
-            .name("doc-preview".into())
-            .spawn(move || {
-                let content = load_preview_blocking(&hit.path, hit.kind, &db_path, &query);
-                let _ = tx.send_blocking(content);
-            });
+        let hit_kind = hit.kind;
+        let cloud_skip_msg = self.loc().t("preview.cloud_only_skip").to_string();
 
         cx.spawn(async move |this, cx| {
-            if let Ok(content) = rx.recv().await {
-                let _ = this.update(cx, |view, cx| {
-                    if view.preview_gen != generation {
-                        return;
-                    }
-                    view.preview.content = content;
-                    view.preview.active_match = 0;
-                    if is_pdf {
-                        let has_text_hits = view.preview.match_count() > 0;
-                        let is_scanned = view.preview.is_scanned_pdf();
-                        if !view.preview.pdf_mode_user_override {
-                            if is_scanned || !has_text_hits {
-                                view.preview.pdf_mode = PdfPreviewMode::PageImage;
-                                if view.preview.pdf_page_image.is_none()
-                                    && !view.preview.pdf_page_loading
-                                {
-                                    let page = view.preview.pdf_page_index;
-                                    view.trigger_pdf_page_render(&hit_path, page, cx);
-                                }
-                            } else {
-                                view.preview.pdf_mode = PdfPreviewMode::Text;
-                                view.preview.pdf_page_index = view.preview.first_match_pdf_page();
-                            }
-                        } else if view.preview.pdf_mode == PdfPreviewMode::PageImage
-                            && view.preview.pdf_page_image.is_none()
-                            && !view.preview.pdf_page_loading
-                        {
-                            let page = view.preview.pdf_page_index;
-                            view.trigger_pdf_page_render(&hit_path, page, cx);
-                        }
-                    }
-                    if view.preview.match_count() > 0 {
-                        view.preview.scroll_to_active_match();
-                    }
-                    cx.notify();
-                });
+            if debounce_ms > 0 {
+                cx.background_executor()
+                    .timer(Duration::from_millis(debounce_ms))
+                    .await;
+                if cancel.load(Ordering::Relaxed) {
+                    return;
+                }
             }
+
+            let path_for_bg = hit_path.clone();
+            let cancel_for_bg = Arc::clone(&cancel);
+            let content_opt = cx
+                .background_executor()
+                .spawn(async move {
+                    load_preview_blocking(
+                        &path_for_bg,
+                        hit_kind,
+                        &db_service,
+                        &query,
+                        &cloud_skip_msg,
+                        &cancel_for_bg,
+                    )
+                })
+                .await;
+
+            let Some(content) = content_opt else {
+                return;
+            };
+
+            let _ = this.update(cx, |view, cx| {
+                if view.preview_gen != generation {
+                    return;
+                }
+                view.preview.content = content;
+                view.preview.active_match = 0;
+                if is_pdf {
+                    let has_text_hits = view.preview.match_count() > 0;
+                    let is_scanned = view.preview.is_scanned_pdf();
+                    if !view.preview.pdf_mode_user_override {
+                        if is_scanned || !has_text_hits {
+                            view.preview.pdf_mode = PdfPreviewMode::PageImage;
+                            if view.preview.pdf_page_image.is_none()
+                                && !view.preview.pdf_page_loading
+                            {
+                                let page = view.preview.pdf_page_index;
+                                view.trigger_pdf_page_render(&hit_path, page, cx);
+                            }
+                        } else {
+                            view.preview.pdf_mode = PdfPreviewMode::Text;
+                            view.preview.pdf_page_index = view.preview.first_match_pdf_page();
+                        }
+                    } else if view.preview.pdf_mode == PdfPreviewMode::PageImage
+                        && view.preview.pdf_page_image.is_none()
+                        && !view.preview.pdf_page_loading
+                    {
+                        let page = view.preview.pdf_page_index;
+                        view.trigger_pdf_page_render(&hit_path, page, cx);
+                    }
+                }
+                if view.preview.match_count() > 0 {
+                    view.preview.scroll_to_active_match();
+                } else {
+                    view.preview
+                        .scroll_handle
+                        .scroll_to_item_strict(0, ScrollStrategy::Top);
+                }
+                cx.notify();
+            });
         })
         .detach();
     }
@@ -1892,7 +1928,15 @@ impl MainView {
         let search_input = self.search_input.clone();
         let query_non_empty = !self.search_input.read(cx).text().is_empty();
         let scroll = self.results_scroll.clone();
-        let selected_index = self.selected_index;
+        let has_third_line = self
+            .results
+            .iter()
+            .any(|h| h.snippet.is_some() || h.is_scanned_pdf);
+        let row_height = if has_third_line {
+            RESULT_ROW_HEIGHT_WITH_SNIPPET
+        } else {
+            RESULT_ROW_HEIGHT_COMPACT
+        };
 
         div()
             .flex_1()
@@ -2045,182 +2089,256 @@ impl MainView {
                     .track_focus(&self.list_focus_handle)
                     .flex_1()
                     .min_h_0()
-                    .overflow_y_scroll()
-                    .track_scroll(&scroll)
+                    .w_full()
                     .p(px(8.0))
-                    .flex()
-                    .flex_col()
-                    .gap(px(4.0))
-                    .children(self.results.iter().enumerate().map(|(idx, hit)| {
-                        let is_sel = idx == selected_index;
-                        let kind_color = t.kind_color(hit.kind);
-                        let source_label = match hit.source {
-                            HitSource::Filename => loc.t("search.source_name"),
-                            HitSource::Content => loc.t("search.source_body"),
-                            HitSource::Both => loc.t("search.source_both"),
-                        };
-                        let snippet = hit.snippet.clone();
-                        let is_scanned = hit.is_scanned_pdf;
+                    .child(
+                        uniform_list(
+                            "results-uniform-list",
+                            self.results.len(),
+                            cx.processor(move |this, range: Range<usize>, _window, cx| {
+                                let t = this.theme;
+                                let loc = this.loc();
+                                let selected_index = this.selected_index;
+                                range
+                                    .filter_map(|idx| {
+                                        let hit = this.results.get(idx)?;
+                                        let is_sel = idx == selected_index;
+                                        let kind_color = t.kind_color(hit.kind);
+                                        let source_label = match hit.source {
+                                            HitSource::Filename => loc.t("search.source_name"),
+                                            HitSource::Content => loc.t("search.source_body"),
+                                            HitSource::Both => loc.t("search.source_both"),
+                                        };
+                                        let snippet = hit.snippet.clone();
+                                        let is_scanned = hit.is_scanned_pdf;
 
-                        div()
-                            .id(("result-row", idx))
-                            .w_full()
-                            .px(px(10.0))
-                            .py(px(7.0))
-                            .rounded(px(6.0))
-                            .cursor(CursorStyle::PointingHand)
-                            .bg(if is_sel {
-                                t.card_selected_bg
-                            } else {
-                                t.card_bg
-                            })
-                            .border_1()
-                            .border_color(if is_sel { t.accent_border } else { t.border })
-                            .hover(move |s| {
-                                if is_sel {
-                                    s
-                                } else {
-                                    s.bg(t.card_hover)
-                                }
-                            })
-                            .on_click(cx.listener(move |this, ev: &gpui::ClickEvent, window, cx| {
-                                window.focus(&this.list_focus_handle, cx);
-                                this.select_index(idx, cx);
-                                if ev.click_count() >= 2 {
-                                    this.open_selected_file(cx);
-                                }
-                            }))
-                            .flex()
-                            .flex_col()
-                            .gap(px(3.0))
-                            // Top line: Badge + Filename + Source tag + Size/Date
-                            .child(
-                                div()
-                                    .w_full()
-                                    .flex()
-                                    .items_center()
-                                    .justify_between()
-                                    .gap(px(6.0))
-                                    .child(
-                                        div()
-                                            .flex_1()
-                                            .min_w_0()
-                                            .flex()
-                                            .items_center()
-                                            .gap(px(6.0))
-                                            .child(
-                                                div()
-                                                    .flex_shrink_0()
-                                                    .px(px(5.0))
-                                                    .py(px(1.0))
-                                                    .rounded(px(4.0))
-                                                    .bg(t.badge_neutral_bg)
-                                                    .text_size(px(9.5))
-                                                    .font_weight(gpui::FontWeight::BOLD)
-                                                    .text_color(kind_color)
-                                                    .child(hit.kind.badge_label()),
-                                            )
-                                            .child(
-                                                div()
-                                                    .flex_1()
-                                                    .min_w_0()
-                                                    .text_size(px(12.5))
-                                                    .font_weight(gpui::FontWeight::SEMIBOLD)
-                                                    .text_color(t.text_primary)
-                                                    .truncate()
-                                                    .child(hit.filename.clone()),
-                                            ),
-                                    )
-                                    .child(
-                                        div()
-                                            .flex_shrink_0()
-                                            .flex()
-                                            .items_center()
-                                            .gap(px(6.0))
-                                            .child(
-                                                div()
-                                                    .flex_shrink_0()
-                                                    .px(px(5.0))
-                                                    .py(px(1.0))
-                                                    .rounded(px(4.0))
-                                                    .bg(if hit.source == HitSource::Filename {
-                                                        t.badge_neutral_bg
-                                                    } else {
-                                                        t.accent_soft
-                                                    })
-                                                    .text_size(px(9.5))
-                                                    .font_weight(gpui::FontWeight::SEMIBOLD)
-                                                    .text_color(
-                                                        if hit.source == HitSource::Filename {
-                                                            t.text_secondary
+                                        Some(
+                                            div()
+                                                .id(("result-row-wrap", idx))
+                                                .w_full()
+                                                .h(px(row_height))
+                                                .pb(px(4.0))
+                                                .child(
+                                                    div()
+                                                        .id(("result-row", idx))
+                                                        .w_full()
+                                                        .h_full()
+                                                        .overflow_hidden()
+                                                        .px(px(10.0))
+                                                        .py(px(6.0))
+                                                        .rounded(px(6.0))
+                                                        .cursor(CursorStyle::PointingHand)
+                                                        .bg(if is_sel {
+                                                            t.card_selected_bg
                                                         } else {
-                                                            t.accent
-                                                        },
-                                                    )
-                                                    .child(source_label),
-                                            )
-                                            .child(
-                                                div()
-                                                    .flex_shrink_0()
-                                                    .text_size(px(10.5))
-                                                    .text_color(t.text_muted)
-                                                    .child(format_size(hit.size)),
-                                            ),
-                                    ),
-                            )
-                            // Second line: Relative path + mtime
-                            .child(
-                                div()
-                                    .w_full()
-                                    .flex()
-                                    .items_center()
-                                    .justify_between()
-                                    .gap(px(8.0))
-                                    .child(
-                                        div()
-                                            .flex_1()
-                                            .min_w_0()
-                                            .text_size(px(10.5))
-                                            .text_color(t.text_muted)
-                                            .truncate()
-                                            .child(hit.rel_path.clone()),
-                                    )
-                                    .child(
-                                        div()
-                                            .flex_shrink_0()
-                                            .text_size(px(10.0))
-                                            .text_color(t.text_muted)
-                                            .child(format_mtime(hit.mtime_secs)),
-                                    ),
-                            )
-                            // Optional content snippet or scanned PDF indicator
-                            .when_some(snippet, |el, snip| {
-                                el.child(
-                                    div()
-                                        .w_full()
-                                        .px(px(6.0))
-                                        .py(px(3.0))
-                                        .rounded(px(4.0))
-                                        .bg(t.bar_bg)
-                                        .text_size(px(11.0))
-                                        .text_color(t.text_secondary)
-                                        .truncate()
-                                        .child(snip),
-                                )
-                            })
-                            .when(is_scanned, |el| {
-                                el.child(
-                                    div()
-                                        .px(px(6.0))
-                                        .py(px(2.0))
-                                        .rounded(px(4.0))
-                                        .bg(t.warning_bg)
-                                        .text_size(px(10.0))
-                                        .text_color(t.warning)
-                                        .child(loc.t("preview.scanned_pdf_banner")),
-                                )
-                            })
-                    }))
+                                                            t.card_bg
+                                                        })
+                                                        .border_1()
+                                                        .border_color(if is_sel {
+                                                            t.accent_border
+                                                        } else {
+                                                            t.border
+                                                        })
+                                                        .hover(move |s| {
+                                                            if is_sel {
+                                                                s
+                                                            } else {
+                                                                s.bg(t.card_hover)
+                                                            }
+                                                        })
+                                                        .on_click(cx.listener(
+                                                            move |this,
+                                                                  ev: &gpui::ClickEvent,
+                                                                  window,
+                                                                  cx| {
+                                                                window.focus(
+                                                                    &this.list_focus_handle,
+                                                                    cx,
+                                                                );
+                                                                this.select_index(idx, 0, cx);
+                                                                if ev.click_count() >= 2 {
+                                                                    this.open_selected_file(cx);
+                                                                }
+                                                            },
+                                                        ))
+                                                        .flex()
+                                                        .flex_col()
+                                                        .gap(px(2.5))
+                                                        // Top line: Badge + Filename + Source tag + preformatted Size
+                                                        .child(
+                                                            div()
+                                                                .w_full()
+                                                                .flex()
+                                                                .items_center()
+                                                                .justify_between()
+                                                                .gap(px(6.0))
+                                                                .child(
+                                                                    div()
+                                                                        .flex_1()
+                                                                        .min_w_0()
+                                                                        .flex()
+                                                                        .items_center()
+                                                                        .gap(px(6.0))
+                                                                        .child(
+                                                                            div()
+                                                                                .flex_shrink_0()
+                                                                                .px(px(5.0))
+                                                                                .py(px(1.0))
+                                                                                .rounded(px(4.0))
+                                                                                .bg(t.badge_neutral_bg)
+                                                                                .text_size(px(9.5))
+                                                                                .font_weight(
+                                                                                    gpui::FontWeight::BOLD,
+                                                                                )
+                                                                                .text_color(
+                                                                                    kind_color,
+                                                                                )
+                                                                                .child(
+                                                                                    hit.kind
+                                                                                        .badge_label(),
+                                                                                ),
+                                                                        )
+                                                                        .child(
+                                                                            div()
+                                                                                .flex_1()
+                                                                                .min_w_0()
+                                                                                .text_size(px(12.5))
+                                                                                .font_weight(
+                                                                                    gpui::FontWeight::SEMIBOLD,
+                                                                                )
+                                                                                .text_color(
+                                                                                    t.text_primary,
+                                                                                )
+                                                                                .truncate()
+                                                                                .child(
+                                                                                    hit.filename
+                                                                                        .clone(),
+                                                                                ),
+                                                                        ),
+                                                                )
+                                                                .child(
+                                                                    div()
+                                                                        .flex_shrink_0()
+                                                                        .flex()
+                                                                        .items_center()
+                                                                        .gap(px(6.0))
+                                                                        .child(
+                                                                            div()
+                                                                                .flex_shrink_0()
+                                                                                .px(px(5.0))
+                                                                                .py(px(1.0))
+                                                                                .rounded(px(4.0))
+                                                                                .bg(
+                                                                                    if hit.source
+                                                                                        == HitSource::Filename
+                                                                                    {
+                                                                                        t.badge_neutral_bg
+                                                                                    } else {
+                                                                                        t.accent_soft
+                                                                                    },
+                                                                                )
+                                                                                .text_size(px(9.5))
+                                                                                .font_weight(
+                                                                                    gpui::FontWeight::SEMIBOLD,
+                                                                                )
+                                                                                .text_color(
+                                                                                    if hit.source
+                                                                                        == HitSource::Filename
+                                                                                    {
+                                                                                        t.text_secondary
+                                                                                    } else {
+                                                                                        t.accent
+                                                                                    },
+                                                                                )
+                                                                                .child(source_label),
+                                                                        )
+                                                                        .child(
+                                                                            div()
+                                                                                .flex_shrink_0()
+                                                                                .text_size(px(10.5))
+                                                                                .text_color(
+                                                                                    t.text_muted,
+                                                                                )
+                                                                                .child(
+                                                                                    hit.size_display
+                                                                                        .clone(),
+                                                                                ),
+                                                                        ),
+                                                                ),
+                                                        )
+                                                        // Second line: Relative path + preformatted mtime
+                                                        .child(
+                                                            div()
+                                                                .w_full()
+                                                                .flex()
+                                                                .items_center()
+                                                                .justify_between()
+                                                                .gap(px(8.0))
+                                                                .child(
+                                                                    div()
+                                                                        .flex_1()
+                                                                        .min_w_0()
+                                                                        .text_size(px(10.5))
+                                                                        .text_color(t.text_muted)
+                                                                        .truncate()
+                                                                        .child(
+                                                                            hit.rel_path.clone(),
+                                                                        ),
+                                                                )
+                                                                .child(
+                                                                    div()
+                                                                        .flex_shrink_0()
+                                                                        .text_size(px(10.0))
+                                                                        .text_color(t.text_muted)
+                                                                        .child(
+                                                                            hit.mtime_display
+                                                                                .clone(),
+                                                                        ),
+                                                                ),
+                                                        )
+                                                        // Optional third line: content snippet or scanned PDF indicator
+                                                        .when_some(snippet, |el, snip| {
+                                                            el.child(
+                                                                div()
+                                                                    .w_full()
+                                                                    .px(px(6.0))
+                                                                    .py(px(2.0))
+                                                                    .rounded(px(4.0))
+                                                                    .bg(t.bar_bg)
+                                                                    .text_size(px(11.0))
+                                                                    .text_color(t.text_secondary)
+                                                                    .truncate()
+                                                                    .child(snip),
+                                                            )
+                                                        })
+                                                        .when(
+                                                            hit.snippet.is_none() && is_scanned,
+                                                            |el| {
+                                                                el.child(
+                                                                    div()
+                                                                        .px(px(6.0))
+                                                                        .py(px(1.5))
+                                                                        .rounded(px(4.0))
+                                                                        .bg(t.warning_bg)
+                                                                        .text_size(px(10.0))
+                                                                        .text_color(t.warning)
+                                                                        .truncate()
+                                                                        .child(loc.t(
+                                                                            "preview.scanned_pdf_banner",
+                                                                        )),
+                                                                )
+                                                            },
+                                                        ),
+                                                ),
+                                        )
+                                    })
+                                    .collect()
+                            }),
+                        )
+                        .track_scroll(&scroll)
+                        .h_full()
+                        .w_full(),
+                    )
                     .into_any_element()
             })
     }
@@ -2844,6 +2962,14 @@ impl Render for MainView {
             },
             |this: &mut Self, _, cx| {
                 this.preview.jump_match(1);
+                cx.notify();
+            },
+            |this: &mut Self, _, cx| {
+                this.preview.expand_window_before();
+                cx.notify();
+            },
+            |this: &mut Self, _, cx| {
+                this.preview.expand_window_after();
                 cx.notify();
             },
             |this: &mut Self, mode, _, cx| this.set_pdf_preview_mode(mode, cx),

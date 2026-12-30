@@ -166,18 +166,90 @@ pub enum HitSource {
     Both,
 }
 
+/// Windows file attribute flags indicating a cloud-only (unhydrated) placeholder file
+/// such as OneDrive Files On-Demand. Opening these files for content extraction would force
+/// Windows to download them from the cloud.
+pub const FILE_ATTRIBUTE_OFFLINE: u32 = 0x0000_1000;
+pub const FILE_ATTRIBUTE_RECALL_ON_OPEN: u32 = 0x0004_0000;
+pub const FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS: u32 = 0x0040_0000;
+
+/// Returns `true` if raw Windows `dwFileAttributes` mark the file as cloud-only / unhydrated.
+pub fn is_cloud_only_attributes(attrs: u32) -> bool {
+    (attrs
+        & (FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS
+            | FILE_ATTRIBUTE_RECALL_ON_OPEN
+            | FILE_ATTRIBUTE_OFFLINE))
+        != 0
+}
+
+/// Returns `true` if `meta` belongs to a Windows cloud-only placeholder file (e.g. OneDrive).
+pub fn is_cloud_only_metadata(meta: &std::fs::Metadata) -> bool {
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::fs::MetadataExt;
+        is_cloud_only_attributes(meta.file_attributes())
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = meta;
+        false
+    }
+}
+
+/// Checks via filesystem metadata whether `path` is a Windows cloud-only placeholder file
+/// without opening or hydrating its content.
+pub fn is_cloud_only_path(path: &Path) -> bool {
+    std::fs::metadata(path)
+        .map(|m| is_cloud_only_metadata(&m))
+        .unwrap_or(false)
+}
+
 #[derive(Debug, Clone)]
 pub struct SearchHit {
     pub path: PathBuf,
     pub rel_path: String,
     pub filename: String,
     pub kind: FileKind,
+    #[allow(dead_code)]
     pub size: u64,
     pub mtime_secs: i64,
+    pub size_display: String,
+    pub mtime_display: String,
     pub source: HitSource,
     pub snippet: Option<String>,
     pub is_scanned_pdf: bool,
     pub score: i32,
+}
+
+impl SearchHit {
+    #[allow(clippy::too_many_arguments)]
+    pub fn new(
+        path: PathBuf,
+        rel_path: String,
+        filename: String,
+        kind: FileKind,
+        size: u64,
+        mtime_secs: i64,
+        source: HitSource,
+        snippet: Option<String>,
+        is_scanned_pdf: bool,
+        score: i32,
+    ) -> Self {
+        Self {
+            path,
+            rel_path,
+            filename,
+            kind,
+            size,
+            mtime_secs,
+            size_display: format_size(size),
+            mtime_display: format_mtime(mtime_secs),
+            source,
+            snippet,
+            is_scanned_pdf,
+            score,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Default)]

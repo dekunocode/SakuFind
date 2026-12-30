@@ -3,7 +3,7 @@ use std::fs::File;
 use std::io::Read;
 use std::path::Path;
 
-use crate::core::types::{ExtractedDoc, FileKind};
+use crate::core::types::{ExtractedDoc, FileKind, is_cloud_only_path};
 
 /// Upper bound on raw bytes read from a single plain-text / source file to avoid OOM on huge logs.
 pub const MAX_TEXT_EXTRACT_BYTES: usize = 4 * 1024 * 1024;
@@ -11,7 +11,15 @@ pub const MAX_TEXT_EXTRACT_BYTES: usize = 4 * 1024 * 1024;
 pub const MAX_STORED_CHARS: usize = 500_000;
 
 /// Extracts searchable plain text from a supported file (text/code, PDF, docx, xlsx, pptx).
+/// Cloud-only placeholder files (e.g. OneDrive Files On-Demand) are safely skipped without
+/// triggering hydration.
 pub fn extract_document(path: &Path) -> Result<ExtractedDoc, String> {
+    if is_cloud_only_path(path) {
+        return Ok(ExtractedDoc {
+            text: String::new(),
+            is_scanned_pdf: false,
+        });
+    }
     let ext = path
         .extension()
         .and_then(|s| s.to_str())

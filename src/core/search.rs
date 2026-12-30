@@ -19,6 +19,12 @@ pub struct SearchQuery {
     pub exclude_terms: Vec<String>,
     pub extensions: Vec<String>,
     pub regex: Option<Regex>,
+    /// Precompiled case-insensitive literal regexes for `include_terms` (avoids per-hit `to_lowercase()`).
+    pub include_regexes: Vec<Regex>,
+    /// Precompiled case-insensitive literal regexes for `exclude_terms`.
+    pub exclude_regexes: Vec<Regex>,
+    /// Precompiled combined matcher used by `find_match_ranges` and `build_snippet`.
+    pub highlight_regex: Option<Regex>,
     pub scope: SearchScope,
     pub kind: FileKind,
     pub date_filter: DateFilter,
@@ -28,32 +34,6 @@ pub struct SearchQuery {
 impl SearchQuery {
     pub fn has_text_criteria(&self) -> bool {
         !self.include_terms.is_empty() || self.regex.is_some()
-    }
-
-    pub fn matches_metadata(
-        &self,
-        kind: FileKind,
-        ext: &str,
-        size: u64,
-        mtime_secs: i64,
-        now_secs: i64,
-    ) -> bool {
-        if self.kind != FileKind::All && kind != self.kind {
-            return false;
-        }
-        if !self.extensions.is_empty() {
-            let ext_lc = ext.to_ascii_lowercase();
-            if !self.extensions.iter().any(|e| e == &ext_lc) {
-                return false;
-            }
-        }
-        if !self.size_filter.matches(size) {
-            return false;
-        }
-        if !self.date_filter.matches(mtime_secs, now_secs) {
-            return false;
-        }
-        true
     }
 }
 
@@ -89,7 +69,10 @@ pub fn parse_query(
             include_terms: Vec::new(),
             exclude_terms: Vec::new(),
             extensions,
+            highlight_regex: regex.clone(),
             regex,
+            include_regexes: Vec::new(),
+            exclude_regexes: Vec::new(),
             scope,
             kind,
             date_filter,
@@ -120,11 +103,51 @@ pub fn parse_query(
         }
     }
 
+    let include_regexes: Vec<Regex> = include_terms
+        .iter()
+        .filter_map(|t| {
+            RegexBuilder::new(&regex::escape(t))
+                .case_insensitive(true)
+                .build()
+                .ok()
+        })
+        .collect();
+    let exclude_regexes: Vec<Regex> = exclude_terms
+        .iter()
+        .filter_map(|t| {
+            RegexBuilder::new(&regex::escape(t))
+                .case_insensitive(true)
+                .build()
+                .ok()
+        })
+        .collect();
+    let highlight_regex = if include_terms.is_empty() {
+        None
+    } else {
+        let pattern = include_terms
+            .iter()
+            .filter(|t| !t.is_empty())
+            .map(|t| regex::escape(t))
+            .collect::<Vec<_>>()
+            .join("|");
+        if pattern.is_empty() {
+            None
+        } else {
+            RegexBuilder::new(&pattern)
+                .case_insensitive(true)
+                .build()
+                .ok()
+        }
+    };
+
     Ok(SearchQuery {
         include_terms,
         exclude_terms,
         extensions,
         regex: None,
+        include_regexes,
+        exclude_regexes,
+        highlight_regex,
         scope,
         kind,
         date_filter,
@@ -159,27 +182,62 @@ fn tokenize_query(raw: &str) -> Vec<String> {
     tokens
 }
 
-/// Checks whether a text haystack matches all positive/negative/regex conditions of `query`.
+/// Checks whether a text haystack matches all positive/negative/regex conditions of `query`
+/// using precompiled matchers (zero full-string `to_lowercase()` allocations).
 pub fn matches_text_query(haystack: &str, query: &SearchQuery) -> bool {
     if let Some(re) = &query.regex {
         return re.is_match(haystack);
     }
-    let lower = haystack.to_lowercase();
-    for excl in &query.exclude_terms {
-        if lower.contains(excl.as_str()) {
-            return false;
+    if !query.exclude_regexes.is_empty() {
+        for excl in &query.exclude_regexes {
+            if excl.is_match(haystack) {
+                return false;
+            }
+        }
+    } else if !query.exclude_terms.is_empty() {
+        let lower = haystack.to_lowercase();
+        for excl in &query.exclude_terms {
+            if lower.contains(excl.as_str()) {
+                return false;
+            }
         }
     }
-    for inc in &query.include_terms {
-        if !lower.contains(inc.as_str()) {
-            return false;
+
+    if !query.include_regexes.is_empty() {
+        for inc in &query.include_regexes {
+            if !inc.is_match(haystack) {
+                return false;
+            }
+        }
+    } else if !query.include_terms.is_empty() {
+        let lower = haystack.to_lowercase();
+        for inc in &query.include_terms {
+            if !lower.contains(inc.as_str()) {
+                return false;
+            }
         }
     }
     true
 }
 
+struct LocalHitBatch<'a> {
+    local: Vec<SearchHit>,
+    shared: &'a std::sync::Mutex<Vec<SearchHit>>,
+}
+
+impl Drop for LocalHitBatch<'_> {
+    fn drop(&mut self) {
+        if !self.local.is_empty()
+            && let Ok(mut guard) = self.shared.lock()
+        {
+            guard.append(&mut self.local);
+        }
+    }
+}
+
 /// Fast parallel on-demand directory scan for filename & relative path matches.
 /// Respects `cancel` so typing a new character aborts in-flight walks immediately.
+/// Accumulates matches thread-locally and merges once per worker thread to eliminate lock contention.
 pub fn scan_filenames_parallel(
     roots: &[PathBuf],
     query: &SearchQuery,
@@ -195,6 +253,8 @@ pub fn scan_filenames_parallel(
         .duration_since(UNIX_EPOCH)
         .map_or(0, |d| d.as_secs() as i64);
     let hits_mutex: std::sync::Mutex<Vec<SearchHit>> = std::sync::Mutex::new(Vec::new());
+    let total_found = std::sync::atomic::AtomicUsize::new(0);
+    let collect_cap = (max_results * 3).max(300);
 
     for root in roots {
         if cancel.load(Ordering::Relaxed) || !root.is_dir() {
@@ -222,10 +282,17 @@ pub fn scan_filenames_parallel(
             let cancel_inner = Arc::clone(cancel);
             let root_ref = root_owned.clone();
             let q = query.clone();
-            let hits_ref = &hits_mutex;
+            let mut batch = LocalHitBatch {
+                local: Vec::new(),
+                shared: &hits_mutex,
+            };
+            let counter = &total_found;
 
             Box::new(move |entry| {
                 if cancel_inner.load(Ordering::Relaxed) {
+                    return ignore::WalkState::Quit;
+                }
+                if counter.load(Ordering::Relaxed) >= collect_cap {
                     return ignore::WalkState::Quit;
                 }
                 let Ok(ent) = entry else {
@@ -234,6 +301,7 @@ pub fn scan_filenames_parallel(
                 if !ent.file_type().is_some_and(|ft| ft.is_file()) {
                     return ignore::WalkState::Continue;
                 }
+                let meta_res = ent.metadata();
                 let path = ent.into_path();
                 let filename = path
                     .file_name()
@@ -247,7 +315,7 @@ pub fn scan_filenames_parallel(
                     .to_ascii_lowercase();
                 let kind = FileKind::from_path(&path);
 
-                // Quick kind & extension check before stat()
+                // Quick kind & extension check before metadata inspection
                 if q.kind != FileKind::All && kind != q.kind {
                     return ignore::WalkState::Continue;
                 }
@@ -284,7 +352,7 @@ pub fn scan_filenames_parallel(
                     }
                 }
 
-                let Ok(meta) = std::fs::metadata(&path) else {
+                let Ok(meta) = meta_res.or_else(|_| std::fs::metadata(&path)) else {
                     return ignore::WalkState::Continue;
                 };
                 let size = meta.len();
@@ -298,22 +366,20 @@ pub fn scan_filenames_parallel(
                     return ignore::WalkState::Continue;
                 }
 
-                if let Ok(mut guard) = hits_ref.lock() {
-                    if guard.len() >= max_results * 3 {
-                        return ignore::WalkState::Quit;
-                    }
-                    guard.push(SearchHit {
-                        path,
-                        rel_path,
-                        filename,
-                        kind,
-                        size,
-                        mtime_secs,
-                        source: HitSource::Filename,
-                        snippet: None,
-                        is_scanned_pdf: false,
-                        score,
-                    });
+                batch.local.push(SearchHit::new(
+                    path,
+                    rel_path,
+                    filename,
+                    kind,
+                    size,
+                    mtime_secs,
+                    HitSource::Filename,
+                    None,
+                    false,
+                    score,
+                ));
+                if counter.fetch_add(1, Ordering::Relaxed) + 1 >= collect_cap {
+                    return ignore::WalkState::Quit;
                 }
                 ignore::WalkState::Continue
             })
@@ -370,37 +436,20 @@ pub fn merge_hybrid_hits(
 }
 
 /// Finds all non-overlapping UTF-8 byte ranges in `text` matching `query` (for right-pane highlighting & F3 jump).
+/// Reuses the precompiled `highlight_regex` on `SearchQuery` without recompiling per document.
 pub fn find_match_ranges(text: &str, query: &SearchQuery) -> Vec<Range<usize>> {
     if text.is_empty() || !query.has_text_criteria() {
         return Vec::new();
     }
 
-    let mut raw_ranges: Vec<Range<usize>> = Vec::new();
+    let Some(re) = query.highlight_regex.as_ref().or(query.regex.as_ref()) else {
+        return Vec::new();
+    };
 
-    if let Some(re) = &query.regex {
-        for m in re.find_iter(text).take(1000) {
-            if m.start() < m.end() {
-                raw_ranges.push(m.start()..m.end());
-            }
-        }
-    } else {
-        // Case-insensitive literal matching preserving original UTF-8 byte offsets via regex::escape
-        let escaped: Vec<String> = query
-            .include_terms
-            .iter()
-            .filter(|t| !t.is_empty())
-            .map(|t| regex::escape(t))
-            .collect();
-        if escaped.is_empty() {
-            return Vec::new();
-        }
-        let pattern = escaped.join("|");
-        if let Ok(re) = RegexBuilder::new(&pattern).case_insensitive(true).build() {
-            for m in re.find_iter(text).take(1000) {
-                if m.start() < m.end() {
-                    raw_ranges.push(m.start()..m.end());
-                }
-            }
+    let mut raw_ranges: Vec<Range<usize>> = Vec::new();
+    for m in re.find_iter(text).take(5000) {
+        if m.start() < m.end() {
+            raw_ranges.push(m.start()..m.end());
         }
     }
 
@@ -419,17 +468,20 @@ pub fn find_match_ranges(text: &str, query: &SearchQuery) -> Vec<Range<usize>> {
     merged
 }
 
-/// Builds a concise single-line snippet around the first match, prefixing with the nearest
-/// `[P.N]` / `[SheetName]` / `[Slide N]` section marker when present.
+/// Builds a concise single-line snippet around the first match using the precompiled matcher,
+/// prefixing with the nearest `[P.N]` / `[SheetName]` / `[Slide N]` section marker when present.
 pub fn build_snippet(content: &str, query: &SearchQuery) -> Option<String> {
-    let ranges = find_match_ranges(content, query);
-    let first = ranges.first()?;
+    let re = query.highlight_regex.as_ref().or(query.regex.as_ref())?;
+    let first = re.find(content)?;
+    if first.start() >= first.end() {
+        return None;
+    }
 
-    let section_prefix = find_enclosing_section_marker(content, first.start);
+    let section_prefix = find_enclosing_section_marker(content, first.start());
 
-    // Collect ~35 chars before and ~70 chars after the first match
-    let before = &content[..first.start];
-    let after = &content[first.start..];
+    // Collect ~32 chars before and ~90 chars after the first match
+    let before = &content[..first.start()];
+    let after = &content[first.start()..];
     let start_byte = before
         .char_indices()
         .rev()
@@ -439,7 +491,7 @@ pub fn build_snippet(content: &str, query: &SearchQuery) -> Option<String> {
         .char_indices()
         .nth(90)
         .map_or(after.len(), |(idx, _)| idx);
-    let end_byte = first.start + end_offset;
+    let end_byte = first.start() + end_offset;
 
     let raw_slice = &content[start_byte..end_byte];
     let compacted: String = raw_slice
@@ -577,47 +629,77 @@ mod tests {
         assert!(matches_text_query("電源基板 Rev.3 議事録", &q));
         assert!(!matches_text_query("電源基板 議事録", &q));
 
-        let fn_hit = SearchHit {
-            path: PathBuf::from(r"C:\tmp\spec.pdf"),
-            rel_path: "spec.pdf".into(),
-            filename: "spec.pdf".into(),
-            kind: FileKind::Pdf,
-            size: 1200,
-            mtime_secs: 100,
-            source: HitSource::Filename,
-            snippet: None,
-            is_scanned_pdf: false,
-            score: 85,
-        };
-        let body_hit = SearchHit {
-            path: PathBuf::from(r"C:\tmp\spec.pdf"),
-            rel_path: "spec.pdf".into(),
-            filename: "spec.pdf".into(),
-            kind: FileKind::Pdf,
-            size: 1200,
-            mtime_secs: 100,
-            source: HitSource::Content,
-            snippet: Some("[P.1] 電源回路".into()),
-            is_scanned_pdf: false,
-            score: 60,
-        };
-        let other_body = SearchHit {
-            path: PathBuf::from(r"C:\tmp\notes.md"),
-            rel_path: "notes.md".into(),
-            filename: "notes.md".into(),
-            kind: FileKind::Text,
-            size: 500,
-            mtime_secs: 200,
-            source: HitSource::Content,
-            snippet: Some("電源回路メモ".into()),
-            is_scanned_pdf: false,
-            score: 60,
-        };
+        let fn_hit = SearchHit::new(
+            PathBuf::from(r"C:\tmp\spec.pdf"),
+            "spec.pdf".into(),
+            "spec.pdf".into(),
+            FileKind::Pdf,
+            1200,
+            100,
+            HitSource::Filename,
+            None,
+            false,
+            85,
+        );
+        let body_hit = SearchHit::new(
+            PathBuf::from(r"C:\tmp\spec.pdf"),
+            "spec.pdf".into(),
+            "spec.pdf".into(),
+            FileKind::Pdf,
+            1200,
+            100,
+            HitSource::Content,
+            Some("[P.1] 電源回路".into()),
+            false,
+            60,
+        );
+        let other_body = SearchHit::new(
+            PathBuf::from(r"C:\tmp\notes.md"),
+            "notes.md".into(),
+            "notes.md".into(),
+            FileKind::Text,
+            500,
+            200,
+            HitSource::Content,
+            Some("電源回路メモ".into()),
+            false,
+            60,
+        );
 
         let merged = merge_hybrid_hits(vec![fn_hit], vec![body_hit, other_body], 50);
         assert_eq!(merged.len(), 2);
         assert_eq!(merged[0].filename, "spec.pdf");
         assert_eq!(merged[0].source, HitSource::Both);
         assert_eq!(merged[0].snippet.as_deref(), Some("[P.1] 電源回路"));
+    }
+
+    #[test]
+    fn precompiled_regex_matchers_handle_include_exclude_and_snippets() {
+        let q = parse_query(
+            "Power 設計 -draft",
+            false,
+            SearchScope::All,
+            FileKind::All,
+            DateFilter::Any,
+            SizeFilter::Any,
+            "",
+        )
+        .unwrap();
+        assert_eq!(q.include_regexes.len(), 2);
+        assert_eq!(q.exclude_regexes.len(), 1);
+        assert!(q.highlight_regex.is_some());
+
+        assert!(matches_text_query("POWER回路の設計書", &q));
+        assert!(!matches_text_query("POWER回路の設計書 DRAFT版", &q));
+        assert!(!matches_text_query("設計書のみ", &q));
+
+        let text = "先頭ダミー\nPOWER回路の設計ガイドです";
+        let ranges = find_match_ranges(text, &q);
+        assert_eq!(ranges.len(), 2);
+        assert_eq!(&text[ranges[0].clone()], "POWER");
+        assert_eq!(&text[ranges[1].clone()], "設計");
+
+        let snip = build_snippet(text, &q).unwrap();
+        assert!(snip.contains("POWER"));
     }
 }
