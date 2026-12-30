@@ -5,8 +5,9 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use gpui::{
-    AnyElement, CursorStyle, FocusHandle, ObjectFit, RenderImage, ScrollEvent, ScrollStrategy,
-    StyledText, UniformListScrollHandle, div, img, prelude::*, px, uniform_list,
+    AnyElement, CursorStyle, FocusHandle, ObjectFit, PinchEvent, RenderImage, ScrollDelta,
+    ScrollEvent, ScrollStrategy, SharedString, StyledText, TouchPhase, UniformListScrollHandle,
+    div, img, prelude::*, px, uniform_list,
 };
 use image::{RgbaImage, imageops::FilterType};
 use smallvec::smallvec;
@@ -49,9 +50,27 @@ pub enum PdfZoom {
     Percent(u32),
 }
 
-const PDF_ZOOM_STEPS: &[u32] = &[50, 75, 100, 125, 150, 200, 250, 300];
+pub const PDF_ZOOM_MIN: u32 = 25;
+pub const PDF_ZOOM_MAX: u32 = 400;
+/// Pixel delta threshold per zoom step for `Ctrl + 2-finger scroll` on precision touchpads.
+pub const PDF_WHEEL_PIXEL_THRESHOLD: f32 = 24.0;
+const PDF_ZOOM_STEPS: &[u32] = &[25, 50, 75, 100, 125, 150, 200, 250, 300, 400];
 
 impl PdfZoom {
+    pub fn as_percent_f32(self) -> f32 {
+        match self {
+            Self::Fit => 100.0,
+            Self::Percent(p) => p as f32,
+        }
+    }
+
+    pub fn from_percent_clamped(pct: f32) -> Self {
+        let clamped = pct
+            .round()
+            .clamp(PDF_ZOOM_MIN as f32, PDF_ZOOM_MAX as f32) as u32;
+        Self::Percent(clamped)
+    }
+
     pub fn zoom_in(self) -> Self {
         let cur = match self {
             Self::Fit => 100,
@@ -61,7 +80,7 @@ impl PdfZoom {
             .iter()
             .copied()
             .find(|&s| s > cur)
-            .unwrap_or(300);
+            .unwrap_or(PDF_ZOOM_MAX);
         Self::Percent(next)
     }
 
@@ -75,8 +94,17 @@ impl PdfZoom {
             .rev()
             .copied()
             .find(|&s| s < cur)
-            .unwrap_or(50);
+            .unwrap_or(PDF_ZOOM_MIN);
         Self::Percent(prev)
+    }
+
+    pub fn apply_step(self, steps: i32) -> Self {
+        let mut z = self;
+        let count = steps.unsigned_abs().min(PDF_ZOOM_STEPS.len() as u32);
+        for _ in 0..count {
+            z = if steps > 0 { z.zoom_in() } else { z.zoom_out() };
+        }
+        z
     }
 
     pub fn label(self) -> String {
@@ -85,6 +113,71 @@ impl PdfZoom {
             Self::Percent(p) => format!("{p}%"),
         }
     }
+}
+
+/// Accumulates fine-grained `ScrollDelta::Pixels` deltas during `Ctrl + 2-finger scroll`
+/// while passing discrete mouse-wheel `ScrollDelta::Lines` directly.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct PdfZoomWheelAccumulator {
+    accum_px: f32,
+}
+
+impl PdfZoomWheelAccumulator {
+    pub fn reset(&mut self) {
+        self.accum_px = 0.0;
+    }
+
+    /// Returns the number of zoom steps (`>0` zoom in, `<0` zoom out, `0` no change).
+    pub fn push(&mut self, delta: ScrollDelta, ctrl_held: bool, phase: TouchPhase) -> i32 {
+        if !ctrl_held {
+            self.accum_px = 0.0;
+            return 0;
+        }
+        let steps = match delta {
+            ScrollDelta::Lines(pt) => {
+                self.accum_px = 0.0;
+                if pt.y > 0.01 {
+                    1
+                } else if pt.y < -0.01 {
+                    -1
+                } else {
+                    0
+                }
+            }
+            ScrollDelta::Pixels(pt) => {
+                let dy = f32::from(pt.y);
+                if !dy.is_finite() || dy.abs() < 1e-4 {
+                    0
+                } else {
+                    if self.accum_px != 0.0 && self.accum_px.signum() != dy.signum() {
+                        self.accum_px = 0.0;
+                    }
+                    self.accum_px += dy;
+                    let mut s = 0i32;
+                    while self.accum_px.abs() >= PDF_WHEEL_PIXEL_THRESHOLD {
+                        if self.accum_px > 0.0 {
+                            s += 1;
+                            self.accum_px -= PDF_WHEEL_PIXEL_THRESHOLD;
+                        } else {
+                            s -= 1;
+                            self.accum_px += PDF_WHEEL_PIXEL_THRESHOLD;
+                        }
+                    }
+                    s.clamp(-4, 4)
+                }
+            }
+        };
+        if matches!(phase, TouchPhase::Ended | TouchPhase::Cancelled) {
+            self.accum_px = 0.0;
+        }
+        steps
+    }
+}
+
+/// Returns `true` when there are at least 2 hits so previous/next match navigation is meaningful.
+#[inline]
+pub fn can_jump_match(total_hits: usize) -> bool {
+    total_hits > 1
 }
 
 #[derive(Clone)]
@@ -232,6 +325,8 @@ pub struct PreviewState {
     pub pdf_mode: PdfPreviewMode,
     pub pdf_mode_user_override: bool,
     pub pdf_zoom: PdfZoom,
+    pub pdf_pinch_pct: Option<f32>,
+    pub pdf_wheel_accum: PdfZoomWheelAccumulator,
     pub pdf_page_index: usize,
     pub pdf_page_count: usize,
     pub pdf_page_image: Option<PdfPageImage>,
@@ -250,6 +345,8 @@ impl PreviewState {
             pdf_mode: PdfPreviewMode::PageImage,
             pdf_mode_user_override: false,
             pdf_zoom: PdfZoom::Fit,
+            pdf_pinch_pct: None,
+            pdf_wheel_accum: PdfZoomWheelAccumulator::default(),
             pdf_page_index: 0,
             pdf_page_count: 0,
             pdf_page_image: None,
@@ -264,6 +361,61 @@ impl PreviewState {
             PreviewContent::Text(data) => data.matches.len(),
             _ => 0,
         }
+    }
+
+    pub fn set_pdf_zoom(&mut self, zoom: PdfZoom) {
+        self.pdf_zoom = zoom;
+        self.pdf_pinch_pct = None;
+        self.pdf_wheel_accum.reset();
+    }
+
+    /// Applies a GPUI `PinchEvent` delta (`scale_delta - 1.0`) smoothly while preserving
+    /// sub-integer precision across frames. Returns `true` if `pdf_zoom` changed.
+    pub fn apply_pdf_pinch(&mut self, delta: f32, phase: TouchPhase) -> bool {
+        match phase {
+            TouchPhase::Started => {
+                self.pdf_pinch_pct = Some(self.pdf_zoom.as_percent_f32());
+                false
+            }
+            TouchPhase::Ended | TouchPhase::Cancelled => {
+                self.pdf_pinch_pct = None;
+                false
+            }
+            TouchPhase::Moved => {
+                if !delta.is_finite() || delta.abs() < 1e-5 {
+                    return false;
+                }
+                let base = self
+                    .pdf_pinch_pct
+                    .unwrap_or_else(|| self.pdf_zoom.as_percent_f32());
+                let factor = (1.0 + delta).clamp(0.5, 2.0);
+                let next_f = (base * factor).clamp(PDF_ZOOM_MIN as f32, PDF_ZOOM_MAX as f32);
+                self.pdf_pinch_pct = Some(next_f);
+                let next_zoom = PdfZoom::from_percent_clamped(next_f);
+                let changed = self.pdf_zoom != next_zoom;
+                self.pdf_zoom = next_zoom;
+                changed
+            }
+        }
+    }
+
+    /// Applies a `ScrollEvent` for `Ctrl + 2-finger scroll` / `Ctrl + wheel` zoom.
+    /// Returns `true` if `pdf_zoom` changed.
+    pub fn apply_pdf_scroll_zoom(
+        &mut self,
+        delta: ScrollDelta,
+        ctrl_held: bool,
+        phase: TouchPhase,
+    ) -> bool {
+        let steps = self.pdf_wheel_accum.push(delta, ctrl_held, phase);
+        if steps == 0 {
+            return false;
+        }
+        self.pdf_pinch_pct = None;
+        let next = self.pdf_zoom.apply_step(steps);
+        let changed = self.pdf_zoom != next;
+        self.pdf_zoom = next;
+        changed
     }
 
     /// Returns the 1-based line number of the active match (or first match) if available.
@@ -740,8 +892,8 @@ pub fn render_preview_pane<V: 'static>(
     on_open: impl Fn(&mut V, &mut gpui::Window, &mut gpui::Context<V>) + 'static,
     on_explorer: impl Fn(&mut V, &mut gpui::Window, &mut gpui::Context<V>) + 'static,
     on_copy_path: impl Fn(&mut V, &mut gpui::Window, &mut gpui::Context<V>) + 'static,
-    on_prev_hit: impl Fn(&mut V, &mut gpui::Window, &mut gpui::Context<V>) + 'static,
-    on_next_hit: impl Fn(&mut V, &mut gpui::Window, &mut gpui::Context<V>) + 'static,
+    on_prev_hit: impl Fn(&mut V, &mut gpui::Window, &mut gpui::Context<V>) + Copy + 'static,
+    on_next_hit: impl Fn(&mut V, &mut gpui::Window, &mut gpui::Context<V>) + Copy + 'static,
     on_expand_before: impl Fn(&mut V, &mut gpui::Window, &mut gpui::Context<V>) + 'static,
     on_expand_after: impl Fn(&mut V, &mut gpui::Window, &mut gpui::Context<V>) + 'static,
     on_pdf_mode: impl Fn(&mut V, PdfPreviewMode, &mut gpui::Window, &mut gpui::Context<V>)
@@ -753,7 +905,10 @@ pub fn render_preview_pane<V: 'static>(
     + Copy
     + 'static,
     on_pdf_zoom: impl Fn(&mut V, PdfZoom, &mut gpui::Window, &mut gpui::Context<V>) + Copy + 'static,
-    on_pdf_wheel_zoom: impl Fn(&mut V, bool, &mut gpui::Window, &mut gpui::Context<V>)
+    on_pdf_scroll_zoom: impl Fn(&mut V, &ScrollEvent, &mut gpui::Window, &mut gpui::Context<V>)
+    + Copy
+    + 'static,
+    on_pdf_pinch_zoom: impl Fn(&mut V, &PinchEvent, &mut gpui::Window, &mut gpui::Context<V>)
     + Copy
     + 'static,
     cx: &mut gpui::Context<V>,
@@ -819,7 +974,16 @@ pub fn render_preview_pane<V: 'static>(
     };
 
     let body: AnyElement = if show_pdf_image {
-        render_pdf_page_body(preview, pane_width, is_scanned, t, loc, on_pdf_wheel_zoom, cx)
+        render_pdf_page_body(
+            preview,
+            pane_width,
+            is_scanned,
+            t,
+            loc,
+            on_pdf_scroll_zoom,
+            on_pdf_pinch_zoom,
+            cx,
+        )
     } else {
         match &preview.content {
             PreviewContent::Empty | PreviewContent::Loading => div()
@@ -1238,10 +1402,10 @@ pub fn render_preview_pane<V: 'static>(
                             .flex()
                             .items_center()
                             .gap(px(4.0))
-                            .child(action_btn(
+                            .child(tooltip_action_btn(
                                 "pv-pdf-zoom-out",
                                 "−",
-                                false,
+                                loc.t("preview.zoom_out_tooltip"),
                                 true,
                                 t,
                                 cx.listener(move |this, _, window, cx| {
@@ -1257,25 +1421,28 @@ pub fn render_preview_pane<V: 'static>(
                                     on_pdf_zoom(this, PdfZoom::Percent(100), window, cx);
                                 }),
                             ))
-                            .child(action_btn(
+                            .child(tooltip_action_btn(
                                 "pv-pdf-zoom-in",
                                 "+",
-                                false,
+                                loc.t("preview.zoom_in_tooltip"),
                                 true,
                                 t,
                                 cx.listener(move |this, _, window, cx| {
                                     on_pdf_zoom(this, zoom_in_val, window, cx);
                                 }),
                             ))
-                            .child(tab_btn(
-                                "pv-pdf-zoom-fit",
-                                loc.t("preview.zoom_fit"),
-                                is_fit,
-                                t,
-                                cx.listener(move |this, _, window, cx| {
-                                    on_pdf_zoom(this, PdfZoom::Fit, window, cx);
-                                }),
-                            )),
+                            .child(
+                                tab_btn(
+                                    "pv-pdf-zoom-fit",
+                                    loc.t("preview.zoom_fit"),
+                                    is_fit,
+                                    t,
+                                    cx.listener(move |this, _, window, cx| {
+                                        on_pdf_zoom(this, PdfZoom::Fit, window, cx);
+                                    }),
+                                )
+                                .tooltip(make_tooltip(loc.t("preview.zoom_fit_tooltip"), t)),
+                            ),
                     )
                     .child(
                         div()
@@ -1292,15 +1459,10 @@ pub fn render_preview_pane<V: 'static>(
                     .position(|&p| p == cur_page_idx)
                     .map(|i| i + 1);
                 let hit_total = hit_pages_for_bar.len();
+                let can_jump = can_jump_match(hit_total);
                 let summary_text = match hit_pos {
-                    Some(pos) => format!(
-                        "{}: {pos}/{hit_total}",
-                        loc.t("preview.pdf_hit_pages")
-                    ),
-                    None => format!(
-                        "{}: {hit_total}",
-                        loc.t("preview.pdf_hit_pages")
-                    ),
+                    Some(pos) => format!("P.{} ({pos}/{hit_total})", cur_page_idx + 1),
+                    None => format!("{} ({hit_total})", loc.t("preview.pdf_hit_pages")),
                 };
                 el.child(
                     div()
@@ -1325,7 +1487,7 @@ pub fn render_preview_pane<V: 'static>(
                                 .child(
                                     div()
                                         .flex_shrink_0()
-                                        .text_size(px(10.5))
+                                        .text_size(px(11.0))
                                         .font_weight(gpui::FontWeight::SEMIBOLD)
                                         .text_color(t.accent)
                                         .child(summary_text),
@@ -1360,9 +1522,33 @@ pub fn render_preview_pane<V: 'static>(
                         .child(
                             div()
                                 .flex_shrink_0()
-                                .text_size(px(10.0))
-                                .text_color(t.text_muted)
-                                .child("F3 / Shift+F3"),
+                                .flex()
+                                .items_center()
+                                .gap(px(4.0))
+                                .child(tooltip_action_btn(
+                                    "pv-pdf-prev-hit",
+                                    "◀",
+                                    loc.t("preview.prev_hit_tooltip"),
+                                    can_jump,
+                                    t,
+                                    cx.listener(move |this, _, window, cx| {
+                                        if can_jump {
+                                            on_prev_hit(this, window, cx);
+                                        }
+                                    }),
+                                ))
+                                .child(tooltip_action_btn(
+                                    "pv-pdf-next-hit",
+                                    "▶",
+                                    loc.t("preview.next_hit_tooltip"),
+                                    can_jump,
+                                    t,
+                                    cx.listener(move |this, _, window, cx| {
+                                        if can_jump {
+                                            on_next_hit(this, window, cx);
+                                        }
+                                    }),
+                                )),
                         ),
                 )
             })
@@ -1370,6 +1556,7 @@ pub fn render_preview_pane<V: 'static>(
         // Match navigation bar (when viewing Text and hits exist)
         .when(!show_pdf_image && match_count > 0, |el| {
             let current_display = (active_match + 1).min(match_count);
+            let can_jump = can_jump_match(match_count);
             el.child(
                 div()
                     .w_full()
@@ -1389,29 +1576,38 @@ pub fn render_preview_pane<V: 'static>(
                             .text_color(t.accent)
                             .child(format!(
                                 "{current_display} / {match_count} {}",
-                                loc.t("preview.match_hits")
+                                loc.t("preview.match_unit")
                             )),
                     )
                     .child(
                         div()
+                            .flex_shrink_0()
                             .flex()
                             .items_center()
                             .gap(px(4.0))
-                            .child(action_btn(
+                            .child(tooltip_action_btn(
                                 "pv-prev-hit",
-                                loc.t("preview.prev_hit"),
-                                false,
-                                true,
+                                "◀",
+                                loc.t("preview.prev_hit_tooltip"),
+                                can_jump,
                                 t,
-                                cx.listener(move |this, _, window, cx| on_prev_hit(this, window, cx)),
+                                cx.listener(move |this, _, window, cx| {
+                                    if can_jump {
+                                        on_prev_hit(this, window, cx);
+                                    }
+                                }),
                             ))
-                            .child(action_btn(
+                            .child(tooltip_action_btn(
                                 "pv-next-hit",
-                                loc.t("preview.next_hit"),
-                                false,
-                                true,
+                                "▶",
+                                loc.t("preview.next_hit_tooltip"),
+                                can_jump,
                                 t,
-                                cx.listener(move |this, _, window, cx| on_next_hit(this, window, cx)),
+                                cx.listener(move |this, _, window, cx| {
+                                    if can_jump {
+                                        on_next_hit(this, window, cx);
+                                    }
+                                }),
                             )),
                     ),
             )
@@ -1476,13 +1672,17 @@ pub fn render_preview_pane<V: 'static>(
         .into_any_element()
 }
 
+#[allow(clippy::too_many_arguments)]
 fn render_pdf_page_body<V: 'static>(
     preview: &PreviewState,
     pane_width: f32,
     is_scanned: bool,
     t: Theme,
     loc: Localizer,
-    on_pdf_wheel_zoom: impl Fn(&mut V, bool, &mut gpui::Window, &mut gpui::Context<V>)
+    on_pdf_scroll_zoom: impl Fn(&mut V, &ScrollEvent, &mut gpui::Window, &mut gpui::Context<V>)
+    + Copy
+    + 'static,
+    on_pdf_pinch_zoom: impl Fn(&mut V, &PinchEvent, &mut gpui::Window, &mut gpui::Context<V>)
     + Copy
     + 'static,
     cx: &mut gpui::Context<V>,
@@ -1490,12 +1690,17 @@ fn render_pdf_page_body<V: 'static>(
     let zoom = preview.pdf_zoom;
 
     div()
+        .id("pdf-preview-body")
         .flex_1()
         .min_h_0()
         .p(px(10.0))
         .flex()
         .flex_col()
         .gap(px(8.0))
+        .on_pinch(cx.listener(move |this, ev: &PinchEvent, window, cx| {
+            cx.stop_propagation();
+            on_pdf_pinch_zoom(this, ev, window, cx);
+        }))
         .when(is_scanned, |el| {
             el.child(
                 div()
@@ -1541,12 +1746,9 @@ fn render_pdf_page_body<V: 'static>(
                     .on_scroll(cx.listener(
                         move |this, ev: &ScrollEvent, window, cx| {
                             if ev.modifiers.control {
-                                let dy = f32::from(ev.delta.pixel_delta(px(20.0)).y);
-                                if dy.abs() > 0.01 {
-                                    cx.stop_propagation();
-                                    on_pdf_wheel_zoom(this, dy > 0.0, window, cx);
-                                }
+                                cx.stop_propagation();
                             }
+                            on_pdf_scroll_zoom(this, ev, window, cx);
                         },
                     ))
                     .child(
@@ -1579,12 +1781,9 @@ fn render_pdf_page_body<V: 'static>(
                         .on_scroll(cx.listener(
                             move |this, ev: &ScrollEvent, window, cx| {
                                 if ev.modifiers.control {
-                                    let dy = f32::from(ev.delta.pixel_delta(px(20.0)).y);
-                                    if dy.abs() > 0.01 {
-                                        cx.stop_propagation();
-                                        on_pdf_wheel_zoom(this, dy > 0.0, window, cx);
-                                    }
+                                    cx.stop_propagation();
                                 }
+                                on_pdf_scroll_zoom(this, ev, window, cx);
                             },
                         ))
                         .child(
@@ -1657,7 +1856,7 @@ fn tab_btn(
     active: bool,
     t: Theme,
     on_click: impl Fn(&gpui::ClickEvent, &mut gpui::Window, &mut gpui::App) + 'static,
-) -> impl IntoElement {
+) -> gpui::Stateful<gpui::Div> {
     div()
         .id(id)
         .flex_shrink_0()
@@ -1677,6 +1876,78 @@ fn tab_btn(
         })
         .text_color(if active { t.accent } else { t.text_secondary })
         .on_click(on_click)
+        .child(label)
+}
+
+struct SimpleTooltip {
+    text: SharedString,
+    bg: gpui::Hsla,
+    border: gpui::Hsla,
+    fg: gpui::Hsla,
+}
+
+impl gpui::Render for SimpleTooltip {
+    fn render(
+        &mut self,
+        _window: &mut gpui::Window,
+        _cx: &mut gpui::Context<Self>,
+    ) -> impl IntoElement {
+        div()
+            .px(px(8.0))
+            .py(px(4.0))
+            .rounded(px(5.0))
+            .bg(self.bg)
+            .border_1()
+            .border_color(self.border)
+            .shadow_md()
+            .text_size(px(11.0))
+            .text_color(self.fg)
+            .child(self.text.clone())
+    }
+}
+
+fn make_tooltip(
+    text: &'static str,
+    t: Theme,
+) -> impl Fn(&mut gpui::Window, &mut gpui::App) -> gpui::AnyView + 'static {
+    move |_window, cx| {
+        cx.new(move |_| SimpleTooltip {
+            text: SharedString::from(text),
+            bg: t.panel_bg,
+            border: t.border,
+            fg: t.text_primary,
+        })
+        .into()
+    }
+}
+
+fn tooltip_action_btn(
+    id: &'static str,
+    label: &'static str,
+    tooltip: &'static str,
+    enabled: bool,
+    t: Theme,
+    on_click: impl Fn(&gpui::ClickEvent, &mut gpui::Window, &mut gpui::App) + 'static,
+) -> impl IntoElement {
+    div()
+        .id(id)
+        .flex_shrink_0()
+        .px(px(7.0))
+        .py(px(3.5))
+        .rounded(px(5.0))
+        .bg(t.card_bg)
+        .border_1()
+        .border_color(t.border_subtle)
+        .tooltip(make_tooltip(tooltip, t))
+        .when(enabled, |el| {
+            el.cursor(CursorStyle::PointingHand)
+                .hover(move |s| s.bg(t.card_hover))
+                .on_click(on_click)
+        })
+        .when(!enabled, |el| el.opacity(0.35))
+        .text_size(px(10.5))
+        .font_weight(gpui::FontWeight::MEDIUM)
+        .text_color(t.text_primary)
         .child(label)
 }
 
@@ -1960,5 +2231,171 @@ mod tests {
         assert_eq!(st.pdf_page_index, 4);
         assert_eq!(st.jump_pdf_hit_page(1), Some(1)); // wraps around
         assert_eq!(st.jump_pdf_hit_page(-1), Some(4)); // backward wrap
+    }
+
+    #[test]
+    fn pdf_pinch_zoom_smooth_and_clamped() {
+        let mut st = PreviewState::new();
+        assert_eq!(st.pdf_zoom, PdfZoom::Fit);
+
+        // Start pinch from Fit -> anchored at 100%
+        assert!(!st.apply_pdf_pinch(0.0, TouchPhase::Started));
+        assert_eq!(st.pdf_pinch_pct, Some(100.0));
+
+        // Tiny sub-integer deltas accumulate cleanly without getting stuck on rounding
+        for _ in 0..10 {
+            st.apply_pdf_pinch(0.004, TouchPhase::Moved);
+        }
+        // 100 * 1.004^10 ≈ 104.07 -> 104%
+        assert_eq!(st.pdf_zoom, PdfZoom::Percent(104));
+
+        // Zoom in repeatedly -> clamped at PDF_ZOOM_MAX (400%)
+        for _ in 0..30 {
+            st.apply_pdf_pinch(0.25, TouchPhase::Moved);
+        }
+        assert_eq!(st.pdf_zoom, PdfZoom::Percent(PDF_ZOOM_MAX));
+
+        // Zoom out repeatedly -> clamped at PDF_ZOOM_MIN (25%)
+        for _ in 0..40 {
+            st.apply_pdf_pinch(-0.25, TouchPhase::Moved);
+        }
+        assert_eq!(st.pdf_zoom, PdfZoom::Percent(PDF_ZOOM_MIN));
+
+        // NaN / infinite delta is ignored safely
+        assert!(!st.apply_pdf_pinch(f32::NAN, TouchPhase::Moved));
+        assert!(!st.apply_pdf_pinch(f32::INFINITY, TouchPhase::Moved));
+        assert_eq!(st.pdf_zoom, PdfZoom::Percent(PDF_ZOOM_MIN));
+
+        // Ended clears active pinch fractional state
+        assert!(!st.apply_pdf_pinch(0.0, TouchPhase::Ended));
+        assert_eq!(st.pdf_pinch_pct, None);
+    }
+
+    #[test]
+    fn pdf_wheel_accumulator_pixels_and_lines() {
+        let mut acc = PdfZoomWheelAccumulator::default();
+
+        // Sub-threshold pixel deltas accumulate until >= 24px
+        assert_eq!(
+            acc.push(
+                ScrollDelta::Pixels(gpui::point(px(0.0), px(10.0))),
+                true,
+                TouchPhase::Moved
+            ),
+            0
+        );
+        assert_eq!(
+            acc.push(
+                ScrollDelta::Pixels(gpui::point(px(0.0), px(10.0))),
+                true,
+                TouchPhase::Moved
+            ),
+            0
+        );
+        assert_eq!(
+            acc.push(
+                ScrollDelta::Pixels(gpui::point(px(0.0), px(6.0))),
+                true,
+                TouchPhase::Moved
+            ),
+            1
+        );
+
+        // Sign reversal resets remainder (2px) immediately before accumulating negative
+        assert_eq!(
+            acc.push(
+                ScrollDelta::Pixels(gpui::point(px(0.0), px(-12.0))),
+                true,
+                TouchPhase::Moved
+            ),
+            0
+        );
+        assert_eq!(
+            acc.push(
+                ScrollDelta::Pixels(gpui::point(px(0.0), px(-12.0))),
+                true,
+                TouchPhase::Moved
+            ),
+            -1
+        );
+
+        // Releasing Ctrl resets accumulated pixels
+        assert_eq!(
+            acc.push(
+                ScrollDelta::Pixels(gpui::point(px(0.0), px(18.0))),
+                true,
+                TouchPhase::Moved
+            ),
+            0
+        );
+        assert_eq!(
+            acc.push(
+                ScrollDelta::Pixels(gpui::point(px(0.0), px(10.0))),
+                false,
+                TouchPhase::Moved
+            ),
+            0
+        );
+        // Next Ctrl+scroll starts fresh from 0 (10px < 24px -> 0)
+        assert_eq!(
+            acc.push(
+                ScrollDelta::Pixels(gpui::point(px(0.0), px(10.0))),
+                true,
+                TouchPhase::Moved
+            ),
+            0
+        );
+
+        // Discrete mouse wheel lines trigger immediate ±1 step
+        assert_eq!(
+            acc.push(
+                ScrollDelta::Lines(gpui::point(0.0, 1.0)),
+                true,
+                TouchPhase::Moved
+            ),
+            1
+        );
+        assert_eq!(
+            acc.push(
+                ScrollDelta::Lines(gpui::point(0.0, -1.0)),
+                true,
+                TouchPhase::Moved
+            ),
+            -1
+        );
+    }
+
+    #[test]
+    fn match_jump_button_enabled_state() {
+        assert!(!can_jump_match(0));
+        assert!(!can_jump_match(1));
+        assert!(can_jump_match(2));
+        assert!(can_jump_match(15));
+    }
+
+    #[test]
+    fn pdf_zoom_keyboard_steps_and_reset() {
+        let mut st = PreviewState::new();
+        assert_eq!(st.pdf_zoom, PdfZoom::Fit);
+
+        // Ctrl+= from Fit -> 125%
+        st.set_pdf_zoom(st.pdf_zoom.apply_step(1));
+        assert_eq!(st.pdf_zoom, PdfZoom::Percent(125));
+
+        // Ctrl+- -> 100%
+        st.set_pdf_zoom(st.pdf_zoom.apply_step(-1));
+        assert_eq!(st.pdf_zoom, PdfZoom::Percent(100));
+
+        // Repeated Ctrl+- clamps at 25%
+        st.set_pdf_zoom(st.pdf_zoom.apply_step(-10));
+        assert_eq!(st.pdf_zoom, PdfZoom::Percent(PDF_ZOOM_MIN));
+
+        // Repeated Ctrl+= clamps at 400%
+        st.set_pdf_zoom(st.pdf_zoom.apply_step(20));
+        assert_eq!(st.pdf_zoom, PdfZoom::Percent(PDF_ZOOM_MAX));
+
+        // Ctrl+0 resets to Fit
+        st.set_pdf_zoom(PdfZoom::Fit);
+        assert_eq!(st.pdf_zoom, PdfZoom::Fit);
     }
 }

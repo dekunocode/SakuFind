@@ -65,6 +65,9 @@ actions!(
         JumpPrevMatch,
         PdfPrevPage,
         PdfNextPage,
+        PdfZoomIn,
+        PdfZoomOut,
+        PdfZoomReset,
         TogglePreviewPane,
         FocusLeftPane,
         FocusResultsPane,
@@ -95,6 +98,10 @@ pub fn register_key_bindings(cx: &mut App) {
         KeyBinding::new("shift-f3", JumpPrevMatch, Some("AppRoot")),
         KeyBinding::new("pageup", PdfPrevPage, Some("AppRoot")),
         KeyBinding::new("pagedown", PdfNextPage, Some("AppRoot")),
+        KeyBinding::new("ctrl-=", PdfZoomIn, Some("AppRoot && !AppTextInput")),
+        KeyBinding::new("ctrl-+", PdfZoomIn, Some("AppRoot && !AppTextInput")),
+        KeyBinding::new("ctrl--", PdfZoomOut, Some("AppRoot && !AppTextInput")),
+        KeyBinding::new("ctrl-0", PdfZoomReset, Some("AppRoot && !AppTextInput")),
         KeyBinding::new("escape", DismissOverlay, Some("AppRoot")),
     ]);
 }
@@ -1122,9 +1129,30 @@ impl MainView {
         cx.notify();
     }
 
+    fn is_pdf_image_preview_active(&self) -> bool {
+        !self.settings.right_pane_collapsed
+            && self.selected_hit().is_some_and(|h| h.kind == FileKind::Pdf)
+            && self.preview.pdf_mode == PdfPreviewMode::PageImage
+    }
+
     fn set_pdf_zoom(&mut self, zoom: PdfZoom, cx: &mut Context<Self>) {
-        self.preview.pdf_zoom = zoom;
+        self.preview.set_pdf_zoom(zoom);
         cx.notify();
+    }
+
+    fn zoom_pdf_step(&mut self, delta: i32, cx: &mut Context<Self>) {
+        if !self.is_pdf_image_preview_active() {
+            return;
+        }
+        let next = self.preview.pdf_zoom.apply_step(delta);
+        self.set_pdf_zoom(next, cx);
+    }
+
+    fn reset_pdf_zoom(&mut self, cx: &mut Context<Self>) {
+        if !self.is_pdf_image_preview_active() {
+            return;
+        }
+        self.set_pdf_zoom(PdfZoom::Fit, cx);
     }
 
     fn trigger_preview_load(&mut self, debounce_ms: u64, cx: &mut Context<Self>) {
@@ -1165,7 +1193,7 @@ impl MainView {
                 .scroll_handle
                 .scroll_to_item_strict(0, ScrollStrategy::Top);
             self.preview.pdf_mode_user_override = false;
-            self.preview.pdf_zoom = PdfZoom::Fit;
+            self.preview.set_pdf_zoom(PdfZoom::Fit);
             self.preview.pdf_page_index = 0;
             self.preview.pdf_page_count = 0;
             self.preview.pdf_page_image = None;
@@ -4477,13 +4505,19 @@ impl Render for MainView {
                 |this: &mut Self, _, cx| this.step_pdf_page(1, cx),
                 |this: &mut Self, page_idx, _, cx| this.jump_pdf_to_page(page_idx, cx),
                 |this: &mut Self, zoom, _, cx| this.set_pdf_zoom(zoom, cx),
-                |this: &mut Self, zoom_in, _, cx| {
-                    let next = if zoom_in {
-                        this.preview.pdf_zoom.zoom_in()
-                    } else {
-                        this.preview.pdf_zoom.zoom_out()
-                    };
-                    this.set_pdf_zoom(next, cx);
+                |this: &mut Self, ev, _, cx| {
+                    if this.preview.apply_pdf_scroll_zoom(
+                        ev.delta,
+                        ev.modifiers.control,
+                        ev.touch_phase,
+                    ) {
+                        cx.notify();
+                    }
+                },
+                |this: &mut Self, ev, _, cx| {
+                    if this.preview.apply_pdf_pinch(ev.delta, ev.phase) {
+                        cx.notify();
+                    }
                 },
                 cx,
             ))
@@ -4645,6 +4679,21 @@ impl Render for MainView {
             .on_action(cx.listener(|this, _: &PdfNextPage, _, cx| {
                 if !this.is_modal_blocking() {
                     this.step_pdf_page(1, cx);
+                }
+            }))
+            .on_action(cx.listener(|this, _: &PdfZoomIn, _, cx| {
+                if !this.is_modal_blocking() {
+                    this.zoom_pdf_step(1, cx);
+                }
+            }))
+            .on_action(cx.listener(|this, _: &PdfZoomOut, _, cx| {
+                if !this.is_modal_blocking() {
+                    this.zoom_pdf_step(-1, cx);
+                }
+            }))
+            .on_action(cx.listener(|this, _: &PdfZoomReset, _, cx| {
+                if !this.is_modal_blocking() {
+                    this.reset_pdf_zoom(cx);
                 }
             }))
             .on_action(cx.listener(|this, _: &DismissOverlay, window, cx| {
