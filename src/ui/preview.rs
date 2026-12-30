@@ -5,8 +5,8 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use gpui::{
-    AnyElement, CursorStyle, ObjectFit, RenderImage, ScrollStrategy, StyledText,
-    UniformListScrollHandle, div, img, prelude::*, px, uniform_list,
+    AnyElement, CursorStyle, FocusHandle, ObjectFit, RenderImage, ScrollEvent, ScrollStrategy,
+    StyledText, UniformListScrollHandle, div, img, prelude::*, px, uniform_list,
 };
 use image::{RgbaImage, imageops::FilterType};
 use smallvec::smallvec;
@@ -18,7 +18,8 @@ use crate::core::types::{FileKind, SearchHit, is_cloud_only_path};
 use crate::i18n::Localizer;
 use crate::ui::theme::Theme;
 
-/// Right-pane fixed width (228 left + 300 center min + 372 right = 900px <= MIN_WINDOW_WIDTH 920px).
+/// Right-pane default width (228 left + 300 center min + 372 right = 900px <= MIN_WINDOW_WIDTH 920px).
+#[cfg_attr(not(test), allow(dead_code))]
 pub const RIGHT_PANE_WIDTH: f32 = 372.0;
 
 /// Number of source lines kept before and after the active match in the preview window (±250 lines).
@@ -39,6 +40,51 @@ pub enum PdfPreviewMode {
     #[default]
     PageImage,
     Text,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum PdfZoom {
+    #[default]
+    Fit,
+    Percent(u32),
+}
+
+const PDF_ZOOM_STEPS: &[u32] = &[50, 75, 100, 125, 150, 200, 250, 300];
+
+impl PdfZoom {
+    pub fn zoom_in(self) -> Self {
+        let cur = match self {
+            Self::Fit => 100,
+            Self::Percent(p) => p,
+        };
+        let next = PDF_ZOOM_STEPS
+            .iter()
+            .copied()
+            .find(|&s| s > cur)
+            .unwrap_or(300);
+        Self::Percent(next)
+    }
+
+    pub fn zoom_out(self) -> Self {
+        let cur = match self {
+            Self::Fit => 100,
+            Self::Percent(p) => p,
+        };
+        let prev = PDF_ZOOM_STEPS
+            .iter()
+            .rev()
+            .copied()
+            .find(|&s| s < cur)
+            .unwrap_or(50);
+        Self::Percent(prev)
+    }
+
+    pub fn label(self) -> String {
+        match self {
+            Self::Fit => "Fit".to_string(),
+            Self::Percent(p) => format!("{p}%"),
+        }
+    }
 }
 
 #[derive(Clone)]
@@ -185,6 +231,7 @@ pub struct PreviewState {
     pub scroll_handle: UniformListScrollHandle,
     pub pdf_mode: PdfPreviewMode,
     pub pdf_mode_user_override: bool,
+    pub pdf_zoom: PdfZoom,
     pub pdf_page_index: usize,
     pub pdf_page_count: usize,
     pub pdf_page_image: Option<PdfPageImage>,
@@ -202,6 +249,7 @@ impl PreviewState {
             scroll_handle: UniformListScrollHandle::new(),
             pdf_mode: PdfPreviewMode::PageImage,
             pdf_mode_user_override: false,
+            pdf_zoom: PdfZoom::Fit,
             pdf_page_index: 0,
             pdf_page_count: 0,
             pdf_page_image: None,
@@ -216,6 +264,62 @@ impl PreviewState {
             PreviewContent::Text(data) => data.matches.len(),
             _ => 0,
         }
+    }
+
+    /// Returns the 1-based line number of the active match (or first match) if available.
+    pub fn active_match_line_no(&self) -> Option<usize> {
+        let PreviewContent::Text(data) = &self.content else {
+            return None;
+        };
+        data.matches
+            .get(self.active_match)
+            .or_else(|| data.matches.first())
+            .map(|m| m.line_no)
+    }
+
+    /// Returns sorted unique 0-based PDF page indices containing at least one search hit.
+    pub fn hit_pdf_pages(&self) -> Vec<usize> {
+        let PreviewContent::Text(data) = &self.content else {
+            return Vec::new();
+        };
+        let mut pages: Vec<usize> = data.matches.iter().map(|m| m.pdf_page).collect();
+        pages.sort_unstable();
+        pages.dedup();
+        pages
+    }
+
+    /// Jumps to the next (`delta > 0`) or previous (`delta < 0`) PDF page containing a search hit.
+    /// Syncs `active_match` to the first match on that page and returns the new 0-based page index.
+    pub fn jump_pdf_hit_page(&mut self, delta: isize) -> Option<usize> {
+        let pages = self.hit_pdf_pages();
+        if pages.is_empty() {
+            return None;
+        }
+        let cur = self.pdf_page_index;
+        let target = if delta >= 0 {
+            pages
+                .iter()
+                .copied()
+                .find(|&p| p > cur)
+                .unwrap_or(pages[0])
+        } else {
+            pages
+                .iter()
+                .rev()
+                .copied()
+                .find(|&p| p < cur)
+                .unwrap_or(*pages.last().unwrap())
+        };
+        self.pdf_page_index = target;
+        if let PreviewContent::Text(data) = &mut self.content
+            && let Some(match_idx) = data.matches.iter().position(|m| m.pdf_page == target)
+        {
+            self.active_match = match_idx;
+            if let Some(loc) = data.matches.get(match_idx).cloned() {
+                data.ensure_line_in_window(loc.source_line_idx);
+            }
+        }
+        Some(target)
     }
 
     pub fn is_scanned_pdf(&self) -> bool {
@@ -629,6 +733,8 @@ fn split_visual_chunks(line: &str, max_cols: usize) -> Vec<Range<usize>> {
 pub fn render_preview_pane<V: 'static>(
     selected: Option<&SearchHit>,
     preview: &PreviewState,
+    pane_width: f32,
+    focus_handle: &FocusHandle,
     t: Theme,
     loc: Localizer,
     on_open: impl Fn(&mut V, &mut gpui::Window, &mut gpui::Context<V>) + 'static,
@@ -643,11 +749,20 @@ pub fn render_preview_pane<V: 'static>(
     + 'static,
     on_pdf_prev_page: impl Fn(&mut V, &mut gpui::Window, &mut gpui::Context<V>) + 'static,
     on_pdf_next_page: impl Fn(&mut V, &mut gpui::Window, &mut gpui::Context<V>) + 'static,
+    on_pdf_jump_page: impl Fn(&mut V, usize, &mut gpui::Window, &mut gpui::Context<V>)
+    + Copy
+    + 'static,
+    on_pdf_zoom: impl Fn(&mut V, PdfZoom, &mut gpui::Window, &mut gpui::Context<V>) + Copy + 'static,
+    on_pdf_wheel_zoom: impl Fn(&mut V, bool, &mut gpui::Window, &mut gpui::Context<V>)
+    + Copy
+    + 'static,
     cx: &mut gpui::Context<V>,
 ) -> AnyElement {
     let Some(hit) = selected else {
         return div()
-            .w(px(RIGHT_PANE_WIDTH))
+            .id("preview-pane-root")
+            .track_focus(focus_handle)
+            .w(px(pane_width))
             .flex_shrink_0()
             .h_full()
             .bg(t.panel_bg)
@@ -682,6 +797,11 @@ pub fn render_preview_pane<V: 'static>(
     let active_match = preview.active_match;
     let show_pdf_image = is_pdf && preview.pdf_mode == PdfPreviewMode::PageImage;
     let is_scanned = preview.is_scanned_pdf() || hit.is_scanned_pdf;
+    let hit_pages = if show_pdf_image {
+        preview.hit_pdf_pages()
+    } else {
+        Vec::new()
+    };
 
     // Window metadata for large-file partial window banner
     let window_banner_info: Option<(usize, usize, usize)> = if !show_pdf_image
@@ -699,7 +819,7 @@ pub fn render_preview_pane<V: 'static>(
     };
 
     let body: AnyElement = if show_pdf_image {
-        render_pdf_page_body(preview, is_scanned, t, loc)
+        render_pdf_page_body(preview, pane_width, is_scanned, t, loc, on_pdf_wheel_zoom, cx)
     } else {
         match &preview.content {
             PreviewContent::Empty | PreviewContent::Loading => div()
@@ -896,8 +1016,12 @@ pub fn render_preview_pane<V: 'static>(
     let can_prev = preview.pdf_page_index > 0;
     let can_next = page_count > 0 && preview.pdf_page_index + 1 < page_count;
 
+    let current_zoom = preview.pdf_zoom;
+
     div()
-        .w(px(RIGHT_PANE_WIDTH))
+        .id("preview-pane-root")
+        .track_focus(focus_handle)
+        .w(px(pane_width))
         .flex_shrink_0()
         .h_full()
         .bg(t.panel_bg)
@@ -1087,6 +1211,162 @@ pub fn render_preview_pane<V: 'static>(
                     }),
             )
         })
+        // PDF Zoom toolbar + Hit-Page Navigation bar (Page Image mode)
+        .when(show_pdf_image, |el| {
+            let zoom_out_val = current_zoom.zoom_out();
+            let zoom_in_val = current_zoom.zoom_in();
+            let is_fit = current_zoom == PdfZoom::Fit;
+            let is_100 = current_zoom == PdfZoom::Percent(100);
+            let cur_page_idx = preview.pdf_page_index;
+            let has_hit_pages = !hit_pages.is_empty();
+            let hit_pages_for_bar = hit_pages.clone();
+
+            el.child(
+                div()
+                    .w_full()
+                    .px(px(10.0))
+                    .py(px(4.0))
+                    .bg(t.panel_bg)
+                    .border_b_1()
+                    .border_color(t.border)
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(6.0))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(4.0))
+                            .child(action_btn(
+                                "pv-pdf-zoom-out",
+                                "−",
+                                false,
+                                true,
+                                t,
+                                cx.listener(move |this, _, window, cx| {
+                                    on_pdf_zoom(this, zoom_out_val, window, cx);
+                                }),
+                            ))
+                            .child(tab_btn(
+                                "pv-pdf-zoom-100",
+                                "100%",
+                                is_100,
+                                t,
+                                cx.listener(move |this, _, window, cx| {
+                                    on_pdf_zoom(this, PdfZoom::Percent(100), window, cx);
+                                }),
+                            ))
+                            .child(action_btn(
+                                "pv-pdf-zoom-in",
+                                "+",
+                                false,
+                                true,
+                                t,
+                                cx.listener(move |this, _, window, cx| {
+                                    on_pdf_zoom(this, zoom_in_val, window, cx);
+                                }),
+                            ))
+                            .child(tab_btn(
+                                "pv-pdf-zoom-fit",
+                                loc.t("preview.zoom_fit"),
+                                is_fit,
+                                t,
+                                cx.listener(move |this, _, window, cx| {
+                                    on_pdf_zoom(this, PdfZoom::Fit, window, cx);
+                                }),
+                            )),
+                    )
+                    .child(
+                        div()
+                            .flex_shrink_0()
+                            .text_size(px(10.5))
+                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                            .text_color(t.text_muted)
+                            .child(current_zoom.label()),
+                    ),
+            )
+            .when(has_hit_pages, |el| {
+                let hit_pos = hit_pages_for_bar
+                    .iter()
+                    .position(|&p| p == cur_page_idx)
+                    .map(|i| i + 1);
+                let hit_total = hit_pages_for_bar.len();
+                let summary_text = match hit_pos {
+                    Some(pos) => format!(
+                        "{}: {pos}/{hit_total}",
+                        loc.t("preview.pdf_hit_pages")
+                    ),
+                    None => format!(
+                        "{}: {hit_total}",
+                        loc.t("preview.pdf_hit_pages")
+                    ),
+                };
+                el.child(
+                    div()
+                        .w_full()
+                        .px(px(10.0))
+                        .py(px(4.0))
+                        .bg(t.card_bg)
+                        .border_b_1()
+                        .border_color(t.border)
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(6.0))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .flex()
+                                .items_center()
+                                .flex_wrap()
+                                .gap(px(4.0))
+                                .child(
+                                    div()
+                                        .flex_shrink_0()
+                                        .text_size(px(10.5))
+                                        .font_weight(gpui::FontWeight::SEMIBOLD)
+                                        .text_color(t.accent)
+                                        .child(summary_text),
+                                )
+                                .children(hit_pages_for_bar.into_iter().take(6).map(|p_idx| {
+                                    let is_cur = p_idx == cur_page_idx;
+                                    div()
+                                        .id(("pv-pdf-hit-badge", p_idx))
+                                        .flex_shrink_0()
+                                        .px(px(5.0))
+                                        .py(px(1.0))
+                                        .rounded(px(4.0))
+                                        .cursor(CursorStyle::PointingHand)
+                                        .bg(if is_cur {
+                                            t.highlight_active_bg
+                                        } else {
+                                            t.highlight_bg
+                                        })
+                                        .text_size(px(10.0))
+                                        .font_weight(gpui::FontWeight::BOLD)
+                                        .text_color(if is_cur {
+                                            t.highlight_active_text
+                                        } else {
+                                            t.highlight_text
+                                        })
+                                        .on_click(cx.listener(move |this, _, window, cx| {
+                                            on_pdf_jump_page(this, p_idx, window, cx);
+                                        }))
+                                        .child(format!("P.{}", p_idx + 1))
+                                })),
+                        )
+                        .child(
+                            div()
+                                .flex_shrink_0()
+                                .text_size(px(10.0))
+                                .text_color(t.text_muted)
+                                .child("F3 / Shift+F3"),
+                        ),
+                )
+            })
+        })
         // Match navigation bar (when viewing Text and hits exist)
         .when(!show_pdf_image && match_count > 0, |el| {
             let current_display = (active_match + 1).min(match_count);
@@ -1196,12 +1476,19 @@ pub fn render_preview_pane<V: 'static>(
         .into_any_element()
 }
 
-fn render_pdf_page_body(
+fn render_pdf_page_body<V: 'static>(
     preview: &PreviewState,
+    pane_width: f32,
     is_scanned: bool,
     t: Theme,
     loc: Localizer,
+    on_pdf_wheel_zoom: impl Fn(&mut V, bool, &mut gpui::Window, &mut gpui::Context<V>)
+    + Copy
+    + 'static,
+    cx: &mut gpui::Context<V>,
 ) -> AnyElement {
+    let zoom = preview.pdf_zoom;
+
     div()
         .flex_1()
         .min_h_0()
@@ -1236,14 +1523,50 @@ fn render_pdf_page_body(
                 .child(err.clone())
                 .into_any_element()
         } else if let Some(page_img) = &preview.pdf_page_image {
-            div()
-                .flex_1()
-                .min_h_0()
-                .flex()
-                .flex_col()
-                .gap(px(6.0))
-                .child(
+            let image_area: AnyElement = match zoom {
+                PdfZoom::Fit => div()
+                    .id("pdf-canvas-fit")
+                    .flex_1()
+                    .min_h(px(160.0))
+                    .w_full()
+                    .rounded(px(7.0))
+                    .bg(t.bg)
+                    .border_1()
+                    .border_color(t.border)
+                    .p(px(6.0))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .overflow_hidden()
+                    .on_scroll(cx.listener(
+                        move |this, ev: &ScrollEvent, window, cx| {
+                            if ev.modifiers.control {
+                                let dy = f32::from(ev.delta.pixel_delta(px(20.0)).y);
+                                if dy.abs() > 0.01 {
+                                    cx.stop_propagation();
+                                    on_pdf_wheel_zoom(this, dy > 0.0, window, cx);
+                                }
+                            }
+                        },
+                    ))
+                    .child(
+                        img(page_img.render_image.clone())
+                            .w_full()
+                            .h_full()
+                            .object_fit(ObjectFit::Contain),
+                    )
+                    .into_any_element(),
+                PdfZoom::Percent(pct) => {
+                    let base_w = (pane_width - 40.0).max(200.0);
+                    let scaled_w = (base_w * (pct as f32 / 100.0)).max(120.0);
+                    let aspect = if page_img.width > 0 {
+                        page_img.height as f32 / page_img.width as f32
+                    } else {
+                        1.414
+                    };
+                    let scaled_h = (scaled_w * aspect).max(120.0);
                     div()
+                        .id("pdf-canvas-zoom-scroll")
                         .flex_1()
                         .min_h(px(160.0))
                         .w_full()
@@ -1251,18 +1574,42 @@ fn render_pdf_page_body(
                         .bg(t.bg)
                         .border_1()
                         .border_color(t.border)
+                        .overflow_scroll()
                         .p(px(6.0))
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .overflow_hidden()
+                        .on_scroll(cx.listener(
+                            move |this, ev: &ScrollEvent, window, cx| {
+                                if ev.modifiers.control {
+                                    let dy = f32::from(ev.delta.pixel_delta(px(20.0)).y);
+                                    if dy.abs() > 0.01 {
+                                        cx.stop_propagation();
+                                        on_pdf_wheel_zoom(this, dy > 0.0, window, cx);
+                                    }
+                                }
+                            },
+                        ))
                         .child(
-                            img(page_img.render_image.clone())
-                                .w_full()
-                                .h_full()
-                                .object_fit(ObjectFit::Contain),
-                        ),
-                )
+                            div()
+                                .w(px(scaled_w))
+                                .h(px(scaled_h))
+                                .mx_auto()
+                                .child(
+                                    img(page_img.render_image.clone())
+                                        .w(px(scaled_w))
+                                        .h(px(scaled_h))
+                                        .object_fit(ObjectFit::Contain),
+                                ),
+                        )
+                        .into_any_element()
+                }
+            };
+
+            div()
+                .flex_1()
+                .min_h_0()
+                .flex()
+                .flex_col()
+                .gap(px(6.0))
+                .child(image_area)
                 .child(
                     div()
                         .flex_shrink_0()
@@ -1278,9 +1625,10 @@ fn render_pdf_page_body(
                         .text_size(px(10.5))
                         .text_color(t.text_secondary)
                         .child(format!(
-                            "P.{} / {}",
+                            "P.{} / {} · {}",
                             (preview.pdf_page_index + 1).min(page_img.page_count),
-                            page_img.page_count
+                            page_img.page_count,
+                            zoom.label()
                         ))
                         .child(if preview.pdf_page_loading {
                             loc.t("preview.pdf_rendering").to_string()
@@ -1373,6 +1721,43 @@ fn action_btn(
             t.text_primary
         })
         .child(label)
+}
+
+/// Builds a `StyledText` highlighting all matches of a precompiled `highlight_regex`
+/// for lightweight rendering inside virtualized `uniform_list` result rows.
+pub fn build_query_highlighted_text(
+    text: &str,
+    highlight_regex: Option<&regex::Regex>,
+    t: Theme,
+) -> StyledText {
+    if text.is_empty() {
+        return StyledText::new(" ");
+    }
+    let Some(re) = highlight_regex else {
+        return StyledText::new(text.to_string());
+    };
+    let mut runs: Vec<(Range<usize>, gpui::HighlightStyle)> = Vec::new();
+    for m in re.find_iter(text).take(64) {
+        if m.start() < m.end()
+            && text.is_char_boundary(m.start())
+            && text.is_char_boundary(m.end())
+        {
+            runs.push((
+                m.start()..m.end(),
+                gpui::HighlightStyle {
+                    color: Some(t.highlight_text),
+                    background_color: Some(t.highlight_bg),
+                    font_weight: Some(gpui::FontWeight::BOLD),
+                    ..Default::default()
+                },
+            ));
+        }
+    }
+    if runs.is_empty() {
+        StyledText::new(text.to_string())
+    } else {
+        StyledText::new(text.to_string()).with_highlights(runs)
+    }
 }
 
 fn build_highlighted_styled_text(
@@ -1536,5 +1921,44 @@ mod tests {
         assert!(data.window.start_line <= 749 && 749 < data.window.end_line);
         let vis = data.window.match_visual_line[&0];
         assert_eq!(data.window.lines[vis].line_no, 750);
+    }
+
+    #[test]
+    fn pdf_zoom_steps_and_image_mode_hit_page_jump() {
+        let mut z = PdfZoom::Fit;
+        assert_eq!(z.label(), "Fit");
+        z = z.zoom_in();
+        assert_eq!(z, PdfZoom::Percent(125));
+        z = z.zoom_out();
+        assert_eq!(z, PdfZoom::Percent(100));
+        z = z.zoom_out();
+        assert_eq!(z, PdfZoom::Percent(75));
+
+        let q = parse_query(
+            "電源",
+            false,
+            SearchScope::Content,
+            FileKind::Pdf,
+            DateFilter::Any,
+            SizeFilter::Any,
+            "",
+        )
+        .unwrap();
+        let data = build_text_preview(
+            "[P.1]\n表紙\n[P.2]\n電源回路のブロック図\n[P.3]\n機械仕様\n[P.5]\n電源ノイズ測定結果",
+            false,
+            &q,
+        );
+        let mut st = PreviewState::new();
+        st.content = PreviewContent::Text(data);
+        st.pdf_page_index = 0;
+
+        assert_eq!(st.hit_pdf_pages(), vec![1, 4]);
+        assert_eq!(st.jump_pdf_hit_page(1), Some(1));
+        assert_eq!(st.pdf_page_index, 1);
+        assert_eq!(st.jump_pdf_hit_page(1), Some(4));
+        assert_eq!(st.pdf_page_index, 4);
+        assert_eq!(st.jump_pdf_hit_page(1), Some(1)); // wraps around
+        assert_eq!(st.jump_pdf_hit_page(-1), Some(4)); // backward wrap
     }
 }

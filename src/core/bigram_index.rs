@@ -413,7 +413,8 @@ impl BigramIndex {
     /// Stage-1 RoaringBitmap candidate search (< 1 ms on 10,000+ docs).
     ///
     /// Supports 1-char, 2-char, 3+ char, mixed queries (e.g. `"電源 ノイズ対策"`),
-    /// quoted phrases, exact 1–2 char `-exclude` bitmap subtraction, and full metadata filtering.
+    /// OR clauses (`a | b`, `a OR b`), quoted phrases, exact 1–2 char `-exclude` bitmap subtraction,
+    /// and full metadata filtering (including inline `size:` and `modified:` bounds).
     /// Returns `None` only for regex queries (which cannot be accelerated by literal bigrams).
     pub fn query_candidates(
         &self,
@@ -423,48 +424,14 @@ impl BigramIndex {
         if query.regex.is_some() {
             return None;
         }
-        if self.live_docs.is_empty() || roots.is_empty() || query.include_terms.is_empty() {
+        if self.live_docs.is_empty() || roots.is_empty() || query.include_groups.is_empty() {
             return Some(CandidateResult {
                 doc_ids: Vec::new(),
                 total_candidates: 0,
             });
         }
 
-        // 1. Collect all required include bitmaps first; if any missing -> immediate 0 hits!
-        let mut required_bitmaps: SmallVec<[&RoaringBitmap; 16]> = SmallVec::new();
-        for term in &query.include_terms {
-            let (unis, bis) = extract_query_tokens(term);
-            for bg in bis {
-                match self.bigrams.get(&bg) {
-                    Some(bm) if !bm.is_empty() => required_bitmaps.push(bm),
-                    _ => {
-                        return Some(CandidateResult {
-                            doc_ids: Vec::new(),
-                            total_candidates: 0,
-                        });
-                    }
-                }
-            }
-            for u in unis {
-                match self.unigrams.get(&u) {
-                    Some(bm) if !bm.is_empty() => required_bitmaps.push(bm),
-                    _ => {
-                        return Some(CandidateResult {
-                            doc_ids: Vec::new(),
-                            total_candidates: 0,
-                        });
-                    }
-                }
-            }
-        }
-        if required_bitmaps.is_empty() {
-            return Some(CandidateResult {
-                doc_ids: Vec::new(),
-                total_candidates: 0,
-            });
-        }
-
-        // 2. Resolve allowed root bitmaps
+        // 1. Resolve allowed root bitmaps
         let mut root_bms: SmallVec<[&RoaringBitmap; 8]> = SmallVec::new();
         let mut seen_root_ids: SmallVec<[u16; 8]> = SmallVec::new();
         for r in roots {
@@ -487,7 +454,7 @@ impl BigramIndex {
             });
         }
 
-        // 3. Resolve allowed ext_ids early
+        // 2. Resolve allowed ext_ids early
         let mut allowed_exts: SmallVec<[u16; 8]> = SmallVec::new();
         let has_ext_filter = !query.extensions.is_empty();
         if has_ext_filter {
@@ -506,8 +473,7 @@ impl BigramIndex {
             }
         }
 
-        // 4. Intersect smallest bitmaps first for minimal intermediate work
-        if query.kind != FileKind::All {
+        let kind_bm = if query.kind != FileKind::All {
             let kb = &self.kind_bitmaps[file_kind_to_u8(query.kind) as usize];
             if kb.is_empty() {
                 return Some(CandidateResult {
@@ -515,24 +481,76 @@ impl BigramIndex {
                     total_candidates: 0,
                 });
             }
-            required_bitmaps.push(kb);
-        }
-        if root_bms.len() == 1 {
-            required_bitmaps.push(root_bms[0]);
-        }
+            Some(kb)
+        } else {
+            None
+        };
 
-        required_bitmaps.sort_unstable_by_key(|bm| bm.len());
+        // 3. Evaluate each AND group (smallest bitmap first) and union across OR groups
+        let mut union_acc: Option<RoaringBitmap> = None;
+        for group in &query.include_groups {
+            let mut required_bitmaps: SmallVec<[&RoaringBitmap; 16]> = SmallVec::new();
+            let mut group_possible = true;
+            for term in group {
+                let (unis, bis) = extract_query_tokens(term);
+                for bg in bis {
+                    match self.bigrams.get(&bg) {
+                        Some(bm) if !bm.is_empty() => required_bitmaps.push(bm),
+                        _ => {
+                            group_possible = false;
+                            break;
+                        }
+                    }
+                }
+                if !group_possible {
+                    break;
+                }
+                for u in unis {
+                    match self.unigrams.get(&u) {
+                        Some(bm) if !bm.is_empty() => required_bitmaps.push(bm),
+                        _ => {
+                            group_possible = false;
+                            break;
+                        }
+                    }
+                }
+                if !group_possible {
+                    break;
+                }
+            }
+            if !group_possible || required_bitmaps.is_empty() {
+                continue;
+            }
+            if let Some(kb) = kind_bm {
+                required_bitmaps.push(kb);
+            }
+            if root_bms.len() == 1 {
+                required_bitmaps.push(root_bms[0]);
+            }
+            required_bitmaps.sort_unstable_by_key(|bm| bm.len());
 
-        let mut acc = required_bitmaps[0].clone();
-        for bm in &required_bitmaps[1..] {
-            acc &= *bm;
-            if acc.is_empty() {
-                return Some(CandidateResult {
-                    doc_ids: Vec::new(),
-                    total_candidates: 0,
-                });
+            let mut group_acc = required_bitmaps[0].clone();
+            for bm in &required_bitmaps[1..] {
+                group_acc &= *bm;
+                if group_acc.is_empty() {
+                    break;
+                }
+            }
+            if group_acc.is_empty() {
+                continue;
+            }
+            match &mut union_acc {
+                Some(acc) => *acc |= &group_acc,
+                None => union_acc = Some(group_acc),
             }
         }
+
+        let Some(mut acc) = union_acc else {
+            return Some(CandidateResult {
+                doc_ids: Vec::new(),
+                total_candidates: 0,
+            });
+        };
 
         // Always intersect with live_docs so tombstoned docs never leak
         acc &= &self.live_docs;
@@ -558,26 +576,28 @@ impl BigramIndex {
             }
         }
 
-        // 5. Exact bitmap subtraction for 1–2 char single-token `-exclude` terms!
-        //    (>=3 char or multi-word excludes are verified in Stage 2 to avoid false negatives.)
-        for excl in &query.exclude_terms {
-            if let Some(exact_bm) = self.exact_exclude_bitmap(excl) {
-                acc -= exact_bm;
-                if acc.is_empty() {
-                    return Some(CandidateResult {
-                        doc_ids: Vec::new(),
-                        total_candidates: 0,
-                    });
+        // 4. Exact bitmap subtraction for 1–2 char single-token `-exclude` terms!
+        //    (Skipped in case_sensitive mode so Stage-2 performs exact cased verification.)
+        if !query.case_sensitive {
+            for excl in &query.exclude_terms {
+                if let Some(exact_bm) = self.exact_exclude_bitmap(excl) {
+                    acc -= exact_bm;
+                    if acc.is_empty() {
+                        return Some(CandidateResult {
+                            doc_ids: Vec::new(),
+                            total_candidates: 0,
+                        });
+                    }
                 }
             }
         }
 
-        // 6. Apply compact metadata filters (ext, size, date) and order by mtime DESC
+        // 5. Apply compact metadata filters (ext, size, date) and order by mtime DESC
         let now_secs = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map_or(0, |d| d.as_secs() as i64);
-        let mtime_cutoff = query.date_filter.cutoff_unix_secs(now_secs);
-        let size_filter = query.size_filter;
+        let (mtime_min, mtime_max) = query.resolved_mtime_bounds(now_secs);
+        let (size_min, size_max) = query.resolved_size_bounds();
 
         let mut scored: Vec<(i64, u32)> = Vec::with_capacity(acc.len() as usize);
         for doc_id in acc.iter() {
@@ -587,12 +607,24 @@ impl BigramIndex {
             if has_ext_filter && !allowed_exts.contains(&meta.ext_id) {
                 continue;
             }
-            if let Some(cut) = mtime_cutoff
-                && meta.mtime_secs < cut
+            if let Some(min_t) = mtime_min
+                && meta.mtime_secs < min_t
             {
                 continue;
             }
-            if !size_filter.matches(meta.size) {
+            if let Some(max_t) = mtime_max
+                && meta.mtime_secs > max_t
+            {
+                continue;
+            }
+            if let Some(min_s) = size_min
+                && meta.size < min_s
+            {
+                continue;
+            }
+            if let Some(max_s) = size_max
+                && meta.size > max_s
+            {
                 continue;
             }
             scored.push((meta.mtime_secs, doc_id));
@@ -890,5 +922,69 @@ mod tests {
             avg_ms < 1.0,
             "Stage-1 bitmap filtering took {avg_ms:.4} ms, expected < 1.0 ms"
         );
+    }
+
+    #[test]
+    fn supports_or_clauses_and_inline_size_modified_filters() {
+        let mut idx = BigramIndex::new();
+        let root = PathBuf::from(r"C:\Docs");
+        let root_key = normalize_path_key(&root);
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_secs() as i64;
+
+        idx.upsert_document(
+            1,
+            BigramDocMeta {
+                path_key: normalize_path_key(&root.join("big_power.md")),
+                root_key: root_key.clone(),
+                ext: "md".into(),
+                kind: FileKind::Text,
+                size: 12 * 1024 * 1024,
+                mtime_secs: now - 3600,
+            },
+            "電源回路の仕様書",
+        );
+        idx.upsert_document(
+            2,
+            BigramDocMeta {
+                path_key: normalize_path_key(&root.join("small_thermal.md")),
+                root_key: root_key.clone(),
+                ext: "md".into(),
+                kind: FileKind::Text,
+                size: 100 * 1024,
+                mtime_secs: now - 20 * 86_400,
+            },
+            "放熱設計と熱解析メモ",
+        );
+
+        let q_or = parse_query(
+            "電源 OR 熱解析",
+            false,
+            SearchScope::Content,
+            FileKind::All,
+            DateFilter::Any,
+            SizeFilter::Any,
+            "",
+        )
+        .unwrap();
+        let res_or = idx.query_candidates(std::slice::from_ref(&root), &q_or).unwrap();
+        assert_eq!(res_or.doc_ids, vec![1, 2]);
+
+        let q_filtered = parse_query(
+            "電源 OR 熱解析 size:>10mb modified:7d",
+            false,
+            SearchScope::Content,
+            FileKind::All,
+            DateFilter::Any,
+            SizeFilter::Any,
+            "",
+        )
+        .unwrap();
+        let res_f = idx
+            .query_candidates(std::slice::from_ref(&root), &q_filtered)
+            .unwrap();
+        assert_eq!(res_f.doc_ids, vec![1]);
     }
 }

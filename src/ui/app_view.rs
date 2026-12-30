@@ -6,29 +6,32 @@ use std::time::Duration;
 
 use gpui::{
     App, ClipboardItem, Context, CursorStyle, Entity, ExternalPaths, FocusHandle, Focusable,
-    KeyBinding, MouseButton, ScrollStrategy, Subscription, UniformListScrollHandle, Window,
-    actions, div, prelude::*, px, uniform_list,
+    KeyBinding, MouseButton, MouseDownEvent, MouseMoveEvent, Pixels, Point, ScrollStrategy,
+    Subscription, UniformListScrollHandle, Window, actions, div, prelude::*, px, uniform_list,
 };
 
 use crate::app_meta::{APP_VERSION, COMPANY_NAME, IS_OFFLINE_BUILD, display_name};
 use crate::core::index_db::{DbEvent, DbService, SearchBatch};
 use crate::core::pdf_render::{clear_pdf_bytes_cache, render_pdf_page_bgra};
-use crate::core::search::{SearchQuery, parse_query};
+use crate::core::search::{SearchQuery, parse_query_with_options, sort_search_hits};
 use crate::core::types::{
-    DateFilter, FileKind, HitSource, IndexStats, SearchHit, SearchScope, SizeFilter, format_size,
-    normalize_path_key,
+    DateFilter, FileKind, HitSource, IndexProgress, IndexStats, SearchHit, SearchScope, SizeFilter,
+    SortOrder, format_size, normalize_path_key,
 };
 use crate::i18n::Localizer;
 use crate::sample_workspace::ensure_sample_workspace;
 use crate::sendto;
-use crate::settings::{AppSettings, FolderEntry, index_db_path, save_settings};
+use crate::settings::{
+    AppSettings, DEFAULT_LEFT_PANE_WIDTH, FolderEntry, MAX_LEFT_PANE_WIDTH, MAX_RIGHT_PANE_WIDTH,
+    MIN_LEFT_PANE_WIDTH, MIN_RIGHT_PANE_WIDTH, index_db_path, save_settings,
+};
 use crate::ui::command_palette::{
     CommandPaletteState, PaletteItem, PaletteLabels, PaletteSelectNext, PaletteSelectPrev,
     filter_items, keycap, render_command_palette,
 };
 use crate::ui::preview::{
-    PdfPageImage, PdfPreviewMode, PreviewContent, PreviewState, bgra_to_render_image,
-    load_preview_blocking, render_preview_pane,
+    PdfPageImage, PdfPreviewMode, PdfZoom, PreviewContent, PreviewState, bgra_to_render_image,
+    build_query_highlighted_text, load_preview_blocking, render_preview_pane,
 };
 use crate::ui::text_input::{TextInput, TextInputEvent};
 use crate::ui::theme::{Theme, ThemeMode};
@@ -36,12 +39,14 @@ use crate::ui::theme::{Theme, ThemeMode};
 use crate::updater::{self, CheckOutcome, UpdateInfo, UpdateProgress};
 use crate::win32;
 
-pub const LEFT_PANE_WIDTH: f32 = 228.0;
+#[cfg_attr(not(test), allow(dead_code))]
+pub const LEFT_PANE_WIDTH: f32 = DEFAULT_LEFT_PANE_WIDTH;
 pub const CENTER_PANE_MIN_WIDTH: f32 = 300.0;
 const MAX_RESULTS: usize = 400;
-const PDF_PREVIEW_MAX_DIM: u32 = 1000;
+const PDF_PREVIEW_MAX_DIM: u32 = 1400;
 const SEARCH_DEBOUNCE_MS: u64 = 50;
 const PREVIEW_DEBOUNCE_MS: u64 = 65;
+const HISTORY_CAPTURE_DELAY_MS: u64 = 1200;
 const RESULT_ROW_HEIGHT_COMPACT: f32 = 54.0;
 const RESULT_ROW_HEIGHT_WITH_SNIPPET: f32 = 78.0;
 
@@ -60,6 +65,10 @@ actions!(
         JumpPrevMatch,
         PdfPrevPage,
         PdfNextPage,
+        TogglePreviewPane,
+        FocusLeftPane,
+        FocusResultsPane,
+        FocusPreviewPane,
         DismissOverlay,
     ]
 );
@@ -71,9 +80,14 @@ pub fn register_key_bindings(cx: &mut App) {
         KeyBinding::new("ctrl-f", FocusSearch, Some("AppRoot")),
         KeyBinding::new("/", FocusSearch, Some("AppRoot && !AppTextInput")),
         KeyBinding::new("ctrl-o", AddFolderAction, Some("AppRoot")),
+        KeyBinding::new("ctrl-b", TogglePreviewPane, Some("AppRoot")),
+        KeyBinding::new("ctrl-1", FocusLeftPane, Some("AppRoot")),
+        KeyBinding::new("ctrl-2", FocusResultsPane, Some("AppRoot")),
+        KeyBinding::new("ctrl-3", FocusPreviewPane, Some("AppRoot")),
         KeyBinding::new("up", SelectPrevResult, Some("AppRoot")),
         KeyBinding::new("down", SelectNextResult, Some("AppRoot")),
         KeyBinding::new("enter", OpenSelectedFile, Some("AppRoot")),
+        KeyBinding::new("alt-enter", RevealInExplorerAction, Some("AppRoot")),
         KeyBinding::new("ctrl-e", RevealInExplorerAction, Some("AppRoot")),
         KeyBinding::new("ctrl-shift-c", CopySelectedPath, Some("AppRoot")),
         KeyBinding::new("ctrl-c", CopySelectedPath, Some("ResultList")),
@@ -92,6 +106,8 @@ enum PaletteAction {
     Rescan,
     FocusSearch,
     ToggleRegex,
+    ToggleCaseSensitive,
+    TogglePreviewPane,
     ToggleGitignore,
     ToggleTheme,
     ToggleLang,
@@ -100,6 +116,18 @@ enum PaletteAction {
     ClearCache,
     #[cfg(not(feature = "offline"))]
     CheckUpdate,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum ResizeDrag {
+    LeftPane { start_x: f32, start_width: f32 },
+    RightPane { start_x: f32, start_width: f32 },
+}
+
+#[derive(Debug, Clone, Copy)]
+struct ContextMenuState {
+    hit_index: usize,
+    position: Point<Pixels>,
 }
 
 #[cfg(not(feature = "offline"))]
@@ -123,7 +151,9 @@ struct Toast {
 
 pub struct MainView {
     focus_handle: FocusHandle,
+    left_focus_handle: FocusHandle,
     list_focus_handle: FocusHandle,
+    preview_focus_handle: FocusHandle,
     settings: AppSettings,
     theme: Theme,
     db_path: PathBuf,
@@ -131,6 +161,7 @@ pub struct MainView {
 
     search_input: Entity<TextInput>,
     ext_input: Entity<TextInput>,
+    preset_input: Entity<TextInput>,
     palette: CommandPaletteState,
     _subscriptions: Vec<Subscription>,
 
@@ -151,6 +182,7 @@ pub struct MainView {
     is_searching: bool,
     is_indexing: bool,
     index_stats: IndexStats,
+    index_progress: Option<IndexProgress>,
     search_gen: u64,
     search_cancel: Arc<AtomicBool>,
     index_gen: u64,
@@ -160,6 +192,12 @@ pub struct MainView {
     preview_loaded_key: Option<(PathBuf, u64)>,
     pdf_render_gen: u64,
     pdf_render_cancel: Arc<AtomicBool>,
+
+    active_resize: Option<ResizeDrag>,
+    context_menu: Option<ContextMenuState>,
+    history_open: bool,
+    syntax_help_open: bool,
+    preset_input_open: bool,
 
     settings_open: bool,
     is_dialog_open: bool,
@@ -236,14 +274,31 @@ impl MainView {
                 cx,
             )
         });
+        let preset_input = cx.new(|cx| {
+            TextInput::new(
+                "preset-name-input",
+                loc.t("left.preset_placeholder"),
+                "",
+                26.0,
+                theme,
+                cx,
+            )
+        });
         let palette = CommandPaletteState::new(loc.t("palette.placeholder"), theme, cx);
 
         let sub_search =
             cx.subscribe_in(&search_input, window, |this, _, event, window, cx| match event {
                 TextInputEvent::Changed => this.trigger_search_debounced(cx),
-                TextInputEvent::Submit => this.open_selected_file(cx),
+                TextInputEvent::Submit => {
+                    this.record_current_query_history(cx);
+                    this.open_selected_file(cx);
+                }
                 TextInputEvent::Escape => {
-                    if !this.search_input.read(cx).text().is_empty() {
+                    if this.history_open || this.syntax_help_open {
+                        this.history_open = false;
+                        this.syntax_help_open = false;
+                        cx.notify();
+                    } else if !this.search_input.read(cx).text().is_empty() {
                         this.search_input
                             .update(cx, |inp, cx| inp.set_text_silent("", cx));
                         this.trigger_search(cx);
@@ -258,6 +313,16 @@ impl MainView {
             TextInputEvent::Submit => this.trigger_search(cx),
             TextInputEvent::Escape => {}
         });
+
+        let sub_preset =
+            cx.subscribe_in(&preset_input, window, |this, _, event, _, cx| match event {
+                TextInputEvent::Submit => this.commit_preset_from_input(cx),
+                TextInputEvent::Escape => {
+                    this.preset_input_open = false;
+                    cx.notify();
+                }
+                TextInputEvent::Changed => {}
+            });
 
         let sub_palette = cx.subscribe_in(
             &palette.input,
@@ -289,9 +354,10 @@ impl MainView {
 
         // Spawn resident DB workers asynchronously so UI startup is never blocked on SQLite I/O.
         let db_service = DbService::spawn(db_path.clone());
-        let initial_query = parse_query(
+        let initial_query = parse_query_with_options(
             "",
             false,
+            settings.case_sensitive,
             SearchScope::All,
             FileKind::All,
             DateFilter::Any,
@@ -302,15 +368,18 @@ impl MainView {
 
         let mut view = Self {
             focus_handle: cx.focus_handle(),
+            left_focus_handle: cx.focus_handle(),
             list_focus_handle: cx.focus_handle(),
+            preview_focus_handle: cx.focus_handle(),
             settings,
             theme,
             db_path,
             db_service,
             search_input,
             ext_input,
+            preset_input,
             palette,
-            _subscriptions: vec![sub_search, sub_ext, sub_palette],
+            _subscriptions: vec![sub_search, sub_ext, sub_preset, sub_palette],
             scope: SearchScope::All,
             kind_filter: FileKind::All,
             date_filter: DateFilter::Any,
@@ -326,6 +395,7 @@ impl MainView {
             is_searching: false,
             is_indexing: false,
             index_stats: IndexStats::default(),
+            index_progress: None,
             search_gen: 0,
             search_cancel: Arc::new(AtomicBool::new(false)),
             index_gen: 0,
@@ -335,6 +405,11 @@ impl MainView {
             preview_loaded_key: None,
             pdf_render_gen: 0,
             pdf_render_cancel: Arc::new(AtomicBool::new(false)),
+            active_resize: None,
+            context_menu: None,
+            history_open: false,
+            syntax_help_open: false,
+            preset_input_open: false,
             settings_open: false,
             is_dialog_open: false,
             sendto_registered: sendto::is_registered(),
@@ -384,6 +459,13 @@ impl MainView {
                             } else {
                                 cx.notify();
                             }
+                        }
+                        DbEvent::IndexProgress(progress) => {
+                            view.index_stats = progress.stats.clone();
+                            if view.is_indexing {
+                                view.index_progress = Some(progress);
+                            }
+                            cx.notify();
                         }
                     })
                     .is_ok();
@@ -466,7 +548,144 @@ impl MainView {
     }
 
     fn is_modal_blocking(&self) -> bool {
-        self.is_dialog_open || self.palette.open || self.settings_open
+        self.is_dialog_open
+            || self.palette.open
+            || self.settings_open
+            || self.context_menu.is_some()
+            || self.history_open
+            || self.syntax_help_open
+    }
+
+    fn close_transient_popovers(&mut self) {
+        self.context_menu = None;
+        self.history_open = false;
+        self.syntax_help_open = false;
+    }
+
+    fn cancel_index_sync(&mut self, cx: &mut Context<Self>) {
+        if !self.is_indexing {
+            return;
+        }
+        self.index_cancel.store(true, Ordering::Relaxed);
+        self.index_gen += 1;
+        self.is_indexing = false;
+        self.index_progress = None;
+        let msg = self.loc().t("toast.indexing_cancelled");
+        self.show_toast(msg, false, cx);
+        cx.notify();
+    }
+
+    fn set_sort_order(&mut self, order: SortOrder, cx: &mut Context<Self>) {
+        if self.settings.sort_order == order {
+            return;
+        }
+        self.settings.sort_order = order;
+        self.persist_settings();
+        let prev_path = self.selected_hit().map(|h| h.path.clone());
+        sort_search_hits(&mut self.results, order);
+        if let Some(pp) = prev_path
+            && let Some(new_idx) = self.results.iter().position(|h| h.path == pp)
+        {
+            self.selected_index = new_idx;
+        }
+        cx.notify();
+    }
+
+    fn toggle_case_sensitive(&mut self, cx: &mut Context<Self>) {
+        self.settings.case_sensitive = !self.settings.case_sensitive;
+        self.persist_settings();
+        self.trigger_search(cx);
+    }
+
+    fn toggle_preview_pane(&mut self, cx: &mut Context<Self>) {
+        self.settings.right_pane_collapsed = !self.settings.right_pane_collapsed;
+        self.persist_settings();
+        cx.notify();
+    }
+
+    fn insert_syntax_chip(&mut self, chip: &str, window: &mut Window, cx: &mut Context<Self>) {
+        let cur = self.search_input.read(cx).text().to_string();
+        let next = if cur.trim().is_empty() {
+            chip.to_string()
+        } else if cur.ends_with(' ') {
+            format!("{cur}{chip}")
+        } else {
+            format!("{cur} {chip}")
+        };
+        self.search_input
+            .update(cx, |inp, cx| inp.set_text_silent(next, cx));
+        let fh = self.search_input.read(cx).focus_handle(cx);
+        window.focus(&fh, cx);
+        self.trigger_search(cx);
+    }
+
+    fn record_current_query_history(&mut self, cx: &mut Context<Self>) {
+        let raw = self.search_input.read(cx).text().trim().to_string();
+        if raw.is_empty() {
+            return;
+        }
+        let prev_top = self.settings.search_history.first().cloned();
+        if prev_top.as_deref() == Some(raw.as_str()) {
+            return;
+        }
+        self.settings.push_search_history(&raw);
+        self.persist_settings();
+    }
+
+    fn apply_history_query(&mut self, query: String, window: &mut Window, cx: &mut Context<Self>) {
+        self.history_open = false;
+        self.search_input
+            .update(cx, |inp, cx| inp.set_text_silent(query, cx));
+        let fh = self.search_input.read(cx).focus_handle(cx);
+        window.focus(&fh, cx);
+        self.trigger_search(cx);
+    }
+
+    fn clear_search_history(&mut self, cx: &mut Context<Self>) {
+        self.settings.clear_search_history();
+        self.persist_settings();
+        self.history_open = false;
+        cx.notify();
+    }
+
+    fn commit_preset_from_input(&mut self, cx: &mut Context<Self>) {
+        let name = self.preset_input.read(cx).text().trim().to_string();
+        if name.is_empty() {
+            return;
+        }
+        if self.settings.save_folder_preset(&name) {
+            self.persist_settings();
+            self.preset_input
+                .update(cx, |inp, cx| inp.set_text_silent("", cx));
+            self.preset_input_open = false;
+            let msg = format!("{}: {name}", self.loc().t("toast.preset_saved"));
+            self.show_toast(msg, false, cx);
+        }
+        cx.notify();
+    }
+
+    fn switch_folder_preset(&mut self, name: &str, cx: &mut Context<Self>) {
+        if !self.settings.apply_folder_preset(name) {
+            return;
+        }
+        self.persist_settings();
+        self.sync_watcher();
+        self.preview.clear_pdf_cache();
+        clear_pdf_bytes_cache();
+        self.preview_loaded_key = None;
+        let msg = format!("{}: {name}", self.loc().t("toast.preset_switched"));
+        self.show_toast(msg, false, cx);
+        self.trigger_index_sync(false, cx);
+        self.trigger_search(cx);
+    }
+
+    fn delete_folder_preset(&mut self, name: &str, cx: &mut Context<Self>) {
+        if self.settings.delete_folder_preset(name) {
+            self.persist_settings();
+            let msg = format!("{}: {name}", self.loc().t("toast.preset_deleted"));
+            self.show_toast(msg, false, cx);
+            cx.notify();
+        }
     }
 
     fn add_folder_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -628,6 +847,7 @@ impl MainView {
                         return;
                     }
                     view.is_indexing = false;
+                    view.index_progress = None;
                     match res {
                         Ok((stats, scanned, extracted)) => {
                             view.index_stats = stats;
@@ -739,9 +959,10 @@ impl MainView {
 
         let raw = self.search_input.read(cx).text().to_string();
         let extra_ext = self.ext_input.read(cx).text().to_string();
-        let parsed = match parse_query(
+        let parsed = match parse_query_with_options(
             &raw,
             self.use_regex,
+            self.settings.case_sensitive,
             self.scope,
             self.kind_filter,
             self.date_filter,
@@ -761,6 +982,26 @@ impl MainView {
         };
         self.last_parsed_query = parsed.clone();
         self.query_rev += 1;
+
+        // Capture settled non-empty query into search history after brief idle delay
+        let trimmed_for_hist = raw.trim().to_string();
+        if !trimmed_for_hist.is_empty() {
+            cx.spawn(async move |this, cx| {
+                cx.background_executor()
+                    .timer(Duration::from_millis(HISTORY_CAPTURE_DELAY_MS))
+                    .await;
+                let _ = this.update(cx, |view, _| {
+                    if view.search_gen == generation {
+                        let prev_top = view.settings.search_history.first().cloned();
+                        if prev_top.as_deref() != Some(trimmed_for_hist.as_str()) {
+                            view.settings.push_search_history(&trimmed_for_hist);
+                            view.persist_settings();
+                        }
+                    }
+                });
+            })
+            .detach();
+        }
 
         let cancel = Arc::new(AtomicBool::new(false));
         self.search_cancel = Arc::clone(&cancel);
@@ -802,6 +1043,9 @@ impl MainView {
     ) {
         let prev_path = self.selected_hit().map(|h| h.path.clone());
         self.results = hits;
+        if self.settings.sort_order != SortOrder::Relevance {
+            sort_search_hits(&mut self.results, self.settings.sort_order);
+        }
         if is_final {
             self.is_searching = false;
         }
@@ -840,12 +1084,47 @@ impl MainView {
     }
 
     fn move_result_selection(&mut self, delta: isize, cx: &mut Context<Self>) {
-        if self.results.is_empty() || self.palette.open || self.settings_open {
+        if self.results.is_empty() || self.is_modal_blocking() {
             return;
         }
         let cur = self.selected_index.min(self.results.len() - 1) as isize;
         let next = (cur + delta).rem_euclid(self.results.len() as isize) as usize;
         self.select_index(next, PREVIEW_DEBOUNCE_MS, cx);
+    }
+
+    fn jump_match_or_pdf_hit(&mut self, delta: isize, cx: &mut Context<Self>) {
+        let is_pdf_img = self
+            .selected_hit()
+            .is_some_and(|h| h.kind == FileKind::Pdf)
+            && self.preview.pdf_mode == PdfPreviewMode::PageImage;
+        if is_pdf_img {
+            if let Some(target_page) = self.preview.jump_pdf_hit_page(delta)
+                && let Some(path) = self.preview.path.clone()
+            {
+                self.trigger_pdf_page_render(&path, target_page, cx);
+            }
+            cx.notify();
+            return;
+        }
+        self.preview.jump_match(delta);
+        cx.notify();
+    }
+
+    fn jump_pdf_to_page(&mut self, page_index: usize, cx: &mut Context<Self>) {
+        let Some(hit) = self.selected_hit().cloned() else {
+            return;
+        };
+        if hit.kind != FileKind::Pdf {
+            return;
+        }
+        self.preview.pdf_page_index = page_index;
+        self.trigger_pdf_page_render(&hit.path, page_index, cx);
+        cx.notify();
+    }
+
+    fn set_pdf_zoom(&mut self, zoom: PdfZoom, cx: &mut Context<Self>) {
+        self.preview.pdf_zoom = zoom;
+        cx.notify();
     }
 
     fn trigger_preview_load(&mut self, debounce_ms: u64, cx: &mut Context<Self>) {
@@ -886,6 +1165,7 @@ impl MainView {
                 .scroll_handle
                 .scroll_to_item_strict(0, ScrollStrategy::Top);
             self.preview.pdf_mode_user_override = false;
+            self.preview.pdf_zoom = PdfZoom::Fit;
             self.preview.pdf_page_index = 0;
             self.preview.pdf_page_count = 0;
             self.preview.pdf_page_image = None;
@@ -1092,10 +1372,32 @@ impl MainView {
         let Some(hit) = self.selected_hit().cloned() else {
             return;
         };
-        if let Err(e) = win32::open_with_default_app(&hit.path) {
+        self.open_path_async(hit.path, cx);
+    }
+
+    /// Launches `ShellExecuteW` off the GPUI UI thread so nested COM/Win32 message loops inside
+    /// `ShellExecuteW` never re-enter `WndProc` while GPUI holds an `AppCell` borrow (`0xc0000409`).
+    fn open_path_async(&mut self, path: PathBuf, cx: &mut Context<Self>) {
+        let (tx, rx) = async_channel::bounded::<Result<(), String>>(1);
+        let spawn_res = std::thread::Builder::new()
+            .name("shell-open".into())
+            .spawn(move || {
+                let _ = tx.send_blocking(win32::open_with_default_app(&path));
+            });
+        if let Err(e) = spawn_res {
             let prefix = self.loc().t("toast.open_failed");
             self.show_toast(format!("{prefix}: {e}"), true, cx);
+            return;
         }
+        cx.spawn(async move |this, cx| {
+            if let Ok(Err(e)) = rx.recv().await {
+                let _ = this.update(cx, |view, cx| {
+                    let prefix = view.loc().t("toast.open_failed");
+                    view.show_toast(format!("{prefix}: {e}"), true, cx);
+                });
+            }
+        })
+        .detach();
     }
 
     fn reveal_selected_in_explorer(&mut self, cx: &mut Context<Self>) {
@@ -1111,10 +1413,54 @@ impl MainView {
         let Some(hit) = self.selected_hit().cloned() else {
             return;
         };
+        self.copy_hit_full_path(&hit, cx);
+    }
+
+    fn copy_hit_full_path(&mut self, hit: &SearchHit, cx: &mut Context<Self>) {
         let s = hit.path.to_string_lossy().to_string();
         cx.write_to_clipboard(ClipboardItem::new_string(s));
         let msg = self.loc().t("toast.path_copied");
         self.show_toast(msg, false, cx);
+    }
+
+    fn copy_hit_filename(&mut self, hit: &SearchHit, cx: &mut Context<Self>) {
+        cx.write_to_clipboard(ClipboardItem::new_string(hit.filename.clone()));
+        let msg = self.loc().t("toast.filename_copied");
+        self.show_toast(msg, false, cx);
+    }
+
+    fn copy_hit_rel_path(&mut self, hit: &SearchHit, cx: &mut Context<Self>) {
+        cx.write_to_clipboard(ClipboardItem::new_string(hit.rel_path.clone()));
+        let msg = self.loc().t("toast.rel_path_copied");
+        self.show_toast(msg, false, cx);
+    }
+
+    fn copy_hit_snippet(&mut self, hit: &SearchHit, cx: &mut Context<Self>) {
+        let Some(snip) = &hit.snippet else {
+            return;
+        };
+        cx.write_to_clipboard(ClipboardItem::new_string(snip.clone()));
+        let msg = self.loc().t("toast.snippet_copied");
+        self.show_toast(msg, false, cx);
+    }
+
+    fn open_hit_terminal(&mut self, hit: &SearchHit, cx: &mut Context<Self>) {
+        if let Err(e) = win32::open_folder_in_terminal(&hit.path) {
+            let prefix = self.loc().t("toast.terminal_failed");
+            self.show_toast(format!("{prefix}: {e}"), true, cx);
+        }
+    }
+
+    fn open_hit_in_editor(&mut self, hit: &SearchHit, cx: &mut Context<Self>) {
+        let line = if self.preview.path.as_ref() == Some(&hit.path) {
+            self.preview.active_match_line_no()
+        } else {
+            None
+        };
+        if let Err(e) = win32::open_in_external_editor(&hit.path, line) {
+            let prefix = self.loc().t("toast.editor_failed");
+            self.show_toast(format!("{prefix}: {e}"), true, cx);
+        }
     }
 
     fn toggle_theme(&mut self, cx: &mut Context<Self>) {
@@ -1123,6 +1469,7 @@ impl MainView {
         let t = self.theme;
         self.search_input.update(cx, |inp, cx| inp.set_theme(t, cx));
         self.ext_input.update(cx, |inp, cx| inp.set_theme(t, cx));
+        self.preset_input.update(cx, |inp, cx| inp.set_theme(t, cx));
         self.palette.set_theme(t, cx);
         self.persist_settings();
         cx.notify();
@@ -1136,6 +1483,9 @@ impl MainView {
             .update(cx, |inp, cx| inp.set_placeholder(loc.t("search.placeholder"), cx));
         self.ext_input.update(cx, |inp, cx| {
             inp.set_placeholder(loc.t("left.ext_placeholder"), cx)
+        });
+        self.preset_input.update(cx, |inp, cx| {
+            inp.set_placeholder(loc.t("left.preset_placeholder"), cx)
         });
         self.palette
             .set_placeholder(loc.t("palette.placeholder"), cx);
@@ -1174,6 +1524,7 @@ impl MainView {
             return;
         }
         self.settings_open = false;
+        self.close_transient_popovers();
         self.palette.open(window, cx);
         cx.notify();
     }
@@ -1232,6 +1583,29 @@ impl MainView {
                 subtitle: Some(if self.use_regex { "ON" } else { "OFF" }.into()),
                 shortcut: None,
                 keywords: "regex pattern 正規表現".into(),
+                enabled: true,
+            },
+            PaletteItem {
+                action: PaletteAction::ToggleCaseSensitive,
+                title: loc.t("palette.cmd.toggle_case").into(),
+                subtitle: Some(if self.settings.case_sensitive { "ON" } else { "OFF" }.into()),
+                shortcut: None,
+                keywords: "case sensitive aa match 大文字 小文字 区別".into(),
+                enabled: true,
+            },
+            PaletteItem {
+                action: PaletteAction::TogglePreviewPane,
+                title: loc.t("palette.cmd.toggle_preview").into(),
+                subtitle: Some(
+                    if self.settings.right_pane_collapsed {
+                        "OFF"
+                    } else {
+                        "ON"
+                    }
+                    .into(),
+                ),
+                shortcut: Some("Ctrl+B"),
+                keywords: "preview pane collapse hide sidebar プレビュー 折りたたみ".into(),
                 enabled: true,
             },
             PaletteItem {
@@ -1479,6 +1853,12 @@ impl MainView {
                 self.use_regex = !self.use_regex;
                 self.trigger_search(cx);
             }
+            PaletteAction::ToggleCaseSensitive => {
+                self.toggle_case_sensitive(cx);
+            }
+            PaletteAction::TogglePreviewPane => {
+                self.toggle_preview_pane(cx);
+            }
             PaletteAction::ToggleGitignore => {
                 self.settings.respect_gitignore = !self.settings.respect_gitignore;
                 self.persist_settings();
@@ -1507,6 +1887,9 @@ impl MainView {
         let t = self.theme;
         let loc = self.loc();
         let app_label = display_name(self.settings.language);
+        let has_roots = !self.settings.enabled_roots().is_empty();
+        let progress_opt = self.index_progress.clone();
+        let preview_open = !self.settings.right_pane_collapsed;
 
         div()
             .w_full()
@@ -1520,14 +1903,17 @@ impl MainView {
             .items_center()
             .justify_between()
             .gap(px(10.0))
-            // Brand + Status
+            // Brand + Live Indexing Progress / Calm Watching Status
             .child(
                 div()
+                    .flex_1()
+                    .min_w_0()
                     .flex()
                     .items_center()
                     .gap(px(8.0))
                     .child(
                         div()
+                            .flex_shrink_0()
                             .px(px(7.0))
                             .py(px(2.0))
                             .rounded(px(5.0))
@@ -1539,6 +1925,7 @@ impl MainView {
                     )
                     .child(
                         div()
+                            .flex_shrink_0()
                             .text_size(px(11.5))
                             .text_color(t.text_secondary)
                             .child(loc.t("toolbar.tagline")),
@@ -1560,27 +1947,133 @@ impl MainView {
                         )
                     })
                     .when(self.is_indexing, |el| {
+                        let (processed, total, cur_file) = match &progress_opt {
+                            Some(p) => (p.processed, p.total, p.current_file.as_str()),
+                            None => (0, 0, ""),
+                        };
+                        let pct = if total > 0 {
+                            ((processed as f32 / total as f32) * 100.0).clamp(4.0, 100.0)
+                        } else {
+                            25.0
+                        };
+                        let count_label = if total > 0 {
+                            format!("{processed}/{total}")
+                        } else {
+                            loc.t("left.indexing").to_string()
+                        };
+                        let file_snip = truncate_chars(cur_file, 20);
+                        el.child(
+                            div()
+                                .flex_shrink_0()
+                                .px(px(7.0))
+                                .py(px(2.5))
+                                .rounded(px(5.0))
+                                .bg(t.accent_soft)
+                                .border_1()
+                                .border_color(t.accent_border)
+                                .flex()
+                                .items_center()
+                                .gap(px(6.0))
+                                .child(
+                                    div()
+                                        .w(px(56.0))
+                                        .h(px(5.0))
+                                        .rounded(px(3.0))
+                                        .bg(t.bg)
+                                        .overflow_hidden()
+                                        .child(
+                                            div()
+                                                .h_full()
+                                                .w(px(56.0 * (pct / 100.0)))
+                                                .rounded(px(3.0))
+                                                .bg(t.accent),
+                                        ),
+                                )
+                                .child(
+                                    div()
+                                        .flex_shrink_0()
+                                        .text_size(px(10.5))
+                                        .font_weight(gpui::FontWeight::SEMIBOLD)
+                                        .text_color(t.accent)
+                                        .child(count_label),
+                                )
+                                .when(!file_snip.is_empty(), |row| {
+                                    row.child(
+                                        div()
+                                            .text_size(px(10.0))
+                                            .text_color(t.text_secondary)
+                                            .child(file_snip),
+                                    )
+                                })
+                                .child(
+                                    div()
+                                        .id("tb-cancel-index")
+                                        .flex_shrink_0()
+                                        .px(px(5.0))
+                                        .py(px(0.5))
+                                        .rounded(px(3.0))
+                                        .cursor(CursorStyle::PointingHand)
+                                        .bg(t.danger_bg)
+                                        .hover(move |s| s.opacity(0.85))
+                                        .text_size(px(10.0))
+                                        .font_weight(gpui::FontWeight::SEMIBOLD)
+                                        .text_color(t.danger)
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.cancel_index_sync(cx);
+                                        }))
+                                        .child(loc.t("toolbar.cancel_index")),
+                                ),
+                        )
+                    })
+                    .when(!self.is_indexing && has_roots, |el| {
                         el.child(
                             div()
                                 .flex_shrink_0()
                                 .px(px(6.0))
-                                .py(px(1.5))
+                                .py(px(2.0))
                                 .rounded(px(4.0))
-                                .bg(t.accent_soft)
+                                .bg(t.panel_bg)
                                 .border_1()
-                                .border_color(t.accent_border)
-                                .text_size(px(10.5))
-                                .text_color(t.accent)
-                                .child(loc.t("left.indexing")),
+                                .border_color(t.border)
+                                .flex()
+                                .items_center()
+                                .gap(px(5.0))
+                                .child(
+                                    div()
+                                        .flex_shrink_0()
+                                        .w(px(6.0))
+                                        .h(px(6.0))
+                                        .rounded(px(3.0))
+                                        .bg(t.success),
+                                )
+                                .child(
+                                    div()
+                                        .flex_shrink_0()
+                                        .text_size(px(10.0))
+                                        .text_color(t.text_muted)
+                                        .child(format!(
+                                            "{} · {}",
+                                            loc.t("toolbar.watching"),
+                                            self.index_stats.total_files
+                                        )),
+                                ),
                         )
                     }),
             )
             // Right compact utility controls
             .child(
                 div()
+                    .flex_shrink_0()
                     .flex()
                     .items_center()
                     .gap(px(6.0))
+                    .child(chip_btn(
+                        "tb-toggle-preview",
+                        loc.t("toolbar.preview_toggle"),
+                        preview_open,
+                        t,
+                        cx.listener(|this, _, _, cx| this.toggle_preview_pane(cx)),
+                    ))
                     .child(toolbar_btn(
                         "tb-theme",
                         if self.theme.is_dark { "Light" } else { "Dark" },
@@ -1601,6 +2094,7 @@ impl MainView {
                             if !this.is_dialog_open {
                                 this.sendto_registered = sendto::is_registered();
                                 this.palette.open = false;
+                                this.close_transient_popovers();
                                 this.settings_open = !this.settings_open;
                                 cx.notify();
                             }
@@ -1647,21 +2141,163 @@ impl MainView {
         let t = self.theme;
         let loc = self.loc();
         let folders = self.settings.folders.clone();
+        let presets = self.settings.folder_presets.clone();
+        let active_preset = self.settings.active_preset.clone();
         let ext_input = self.ext_input.clone();
+        let preset_input = self.preset_input.clone();
+        let left_width = self.settings.left_pane_width;
+        let has_roots = !self.settings.enabled_roots().is_empty();
+        let progress_opt = self.index_progress.clone();
 
         div()
             .id("left-pane-scroll")
-            .w(px(LEFT_PANE_WIDTH))
+            .track_focus(&self.left_focus_handle)
+            .w(px(left_width))
             .flex_shrink_0()
             .h_full()
             .bg(t.panel_bg)
-            .border_r_1()
-            .border_color(t.border)
             .overflow_y_scroll()
             .p(px(10.0))
             .flex()
             .flex_col()
             .gap(px(12.0))
+            // Section 0: Workspace / Folder Presets
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(5.0))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .child(section_title(loc.t("left.presets_title"), t))
+                            .child(
+                                div()
+                                    .id("btn-save-preset-toggle")
+                                    .flex_shrink_0()
+                                    .px(px(6.0))
+                                    .py(px(2.0))
+                                    .rounded(px(4.0))
+                                    .cursor(CursorStyle::PointingHand)
+                                    .bg(t.card_bg)
+                                    .border_1()
+                                    .border_color(t.border_subtle)
+                                    .hover(move |s| s.bg(t.card_hover))
+                                    .text_size(px(10.0))
+                                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                                    .text_color(t.text_secondary)
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.preset_input_open = !this.preset_input_open;
+                                        if this.preset_input_open {
+                                            let fh = this.preset_input.read(cx).focus_handle(cx);
+                                            window.focus(&fh, cx);
+                                        }
+                                        cx.notify();
+                                    }))
+                                    .child(loc.t("left.preset_save")),
+                            ),
+                    )
+                    .when(self.preset_input_open, |el| {
+                        el.child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap(px(4.0))
+                                .child(div().flex_1().min_w_0().child(preset_input))
+                                .child(
+                                    div()
+                                        .id("btn-preset-confirm")
+                                        .flex_shrink_0()
+                                        .px(px(6.0))
+                                        .py(px(4.0))
+                                        .rounded(px(4.0))
+                                        .cursor(CursorStyle::PointingHand)
+                                        .bg(t.accent)
+                                        .hover(move |s| s.bg(t.accent_hover))
+                                        .text_size(px(10.5))
+                                        .font_weight(gpui::FontWeight::BOLD)
+                                        .text_color(t.accent_text)
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.commit_preset_from_input(cx);
+                                        }))
+                                        .child(loc.t("left.preset_save_ok")),
+                                ),
+                        )
+                    })
+                    .when(presets.is_empty() && !self.preset_input_open, |el| {
+                        el.child(
+                            div()
+                                .text_size(px(10.0))
+                                .text_color(t.text_muted)
+                                .child(loc.t("left.preset_empty")),
+                        )
+                    })
+                    .when(!presets.is_empty(), |el| {
+                        el.child(div().flex().flex_wrap().gap(px(4.0)).children(
+                            presets.into_iter().enumerate().map(|(idx, preset)| {
+                                let name_for_apply = preset.name.clone();
+                                let name_for_del = preset.name.clone();
+                                let is_active =
+                                    active_preset.as_deref() == Some(preset.name.as_str());
+                                let label = truncate_chars(&preset.name, 14);
+                                div()
+                                    .id(("preset-pill", idx))
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(3.0))
+                                    .px(px(6.0))
+                                    .py(px(2.5))
+                                    .rounded(px(5.0))
+                                    .bg(if is_active { t.accent_soft } else { t.card_bg })
+                                    .border_1()
+                                    .border_color(if is_active {
+                                        t.accent_border
+                                    } else {
+                                        t.border
+                                    })
+                                    .child(
+                                        div()
+                                            .id(("preset-apply", idx))
+                                            .cursor(CursorStyle::PointingHand)
+                                            .text_size(px(10.5))
+                                            .font_weight(if is_active {
+                                                gpui::FontWeight::SEMIBOLD
+                                            } else {
+                                                gpui::FontWeight::NORMAL
+                                            })
+                                            .text_color(if is_active {
+                                                t.accent
+                                            } else {
+                                                t.text_primary
+                                            })
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                this.switch_folder_preset(&name_for_apply, cx);
+                                            }))
+                                            .child(label),
+                                    )
+                                    .child(
+                                        div()
+                                            .id(("preset-del", idx))
+                                            .flex_shrink_0()
+                                            .px(px(2.5))
+                                            .rounded(px(3.0))
+                                            .cursor(CursorStyle::PointingHand)
+                                            .hover(move |s| {
+                                                s.bg(t.danger_bg).text_color(t.danger)
+                                            })
+                                            .text_size(px(10.0))
+                                            .text_color(t.text_muted)
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                this.delete_folder_preset(&name_for_del, cx);
+                                            }))
+                                            .child("×"),
+                                    )
+                            }),
+                        ))
+                    }),
+            )
             // Section 1: Target Folders
             .child(
                 div()
@@ -1909,7 +2545,7 @@ impl MainView {
                             )),
                     ),
             )
-            // Section 4: Local SQLite FTS5 Cache Status & Rescan
+            // Section 4: Local SQLite FTS5 Cache Status, Live Progress & Cancel
             .child(
                 div()
                     .mt_auto()
@@ -1921,7 +2557,35 @@ impl MainView {
                     .flex()
                     .flex_col()
                     .gap(px(5.0))
-                    .child(section_title(loc.t("left.cache_title"), t))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .child(section_title(loc.t("left.cache_title"), t))
+                            .when(!self.is_indexing && has_roots, |el| {
+                                el.child(
+                                    div()
+                                        .flex_shrink_0()
+                                        .flex()
+                                        .items_center()
+                                        .gap(px(4.0))
+                                        .child(
+                                            div()
+                                                .w(px(6.0))
+                                                .h(px(6.0))
+                                                .rounded(px(3.0))
+                                                .bg(t.success),
+                                        )
+                                        .child(
+                                            div()
+                                                .text_size(px(9.5))
+                                                .text_color(t.success)
+                                                .child(loc.t("left.watching_live")),
+                                        ),
+                                )
+                            }),
+                    )
                     .child(stat_row(
                         loc.t("left.cache_files"),
                         format!("{}", self.index_stats.total_files),
@@ -1937,7 +2601,84 @@ impl MainView {
                         format_size(self.index_stats.db_size_bytes),
                         t,
                     ))
-                    .child(
+                    .when(self.is_indexing, |el| {
+                        let (processed, total, cur_file) = match &progress_opt {
+                            Some(p) => (p.processed, p.total, p.current_file.as_str()),
+                            None => (0, 0, ""),
+                        };
+                        let ratio = if total > 0 {
+                            (processed as f32 / total as f32).clamp(0.05, 1.0)
+                        } else {
+                            0.25
+                        };
+                        let progress_label = if total > 0 {
+                            format!("{processed} / {total}")
+                        } else {
+                            loc.t("left.indexing").to_string()
+                        };
+                        let file_display = truncate_chars(cur_file, 26);
+                        el.child(
+                            div()
+                                .mt(px(2.0))
+                                .flex()
+                                .flex_col()
+                                .gap(px(4.0))
+                                .child(
+                                    div()
+                                        .w_full()
+                                        .h(px(5.0))
+                                        .rounded(px(3.0))
+                                        .bg(t.bg)
+                                        .overflow_hidden()
+                                        .child(
+                                            div()
+                                                .h_full()
+                                                .w(gpui::relative(ratio))
+                                                .rounded(px(3.0))
+                                                .bg(t.accent),
+                                        ),
+                                )
+                                .child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .justify_between()
+                                        .text_size(px(10.0))
+                                        .text_color(t.accent)
+                                        .child(progress_label)
+                                        .when(!file_display.is_empty(), |r| {
+                                            r.child(
+                                                div()
+                                                    .text_color(t.text_muted)
+                                                    .child(file_display),
+                                            )
+                                        }),
+                                ),
+                        )
+                    })
+                    .child(if self.is_indexing {
+                        div()
+                            .id("btn-cancel-rescan")
+                            .mt(px(3.0))
+                            .w_full()
+                            .py(px(5.0))
+                            .rounded(px(5.0))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .cursor(CursorStyle::PointingHand)
+                            .bg(t.danger_bg)
+                            .border_1()
+                            .border_color(t.danger)
+                            .hover(move |s| s.opacity(0.85))
+                            .text_size(px(11.0))
+                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                            .text_color(t.danger)
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.cancel_index_sync(cx);
+                            }))
+                            .child(loc.t("left.cancel_index"))
+                    } else {
                         div()
                             .id("btn-rescan")
                             .mt(px(3.0))
@@ -1958,12 +2699,8 @@ impl MainView {
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.trigger_index_sync(true, cx);
                             }))
-                            .child(if self.is_indexing {
-                                loc.t("left.indexing")
-                            } else {
-                                loc.t("left.rescan")
-                            }),
-                    ),
+                            .child(loc.t("left.rescan"))
+                    }),
             )
     }
 
@@ -1973,6 +2710,9 @@ impl MainView {
         let has_folders = !self.settings.folders.is_empty();
         let search_input = self.search_input.clone();
         let query_non_empty = !self.search_input.read(cx).text().is_empty();
+        let case_sensitive = self.settings.case_sensitive;
+        let history_count = self.settings.search_history.len();
+        let current_sort = self.settings.sort_order;
         let scroll = self.results_scroll.clone();
         let has_third_line = self
             .results
@@ -1984,6 +2724,15 @@ impl MainView {
             RESULT_ROW_HEIGHT_COMPACT
         };
 
+        const SYNTAX_CHIPS: [(&str, &str); 6] = [
+            ("ext:pdf", "ext:pdf"),
+            ("path:", "path:"),
+            ("size:>1mb", "size:>1mb"),
+            ("modified:7d", "modified:7d"),
+            ("OR", "OR "),
+            ("-", "-"),
+        ];
+
         div()
             .flex_1()
             .min_w(px(CENTER_PANE_MIN_WIDTH))
@@ -1992,25 +2741,96 @@ impl MainView {
             .flex()
             .flex_col()
             .overflow_hidden()
-            // Search Bar + Scope tabs
+            // Search Bar + Syntax Helper Chips + Scope & Sort Header
             .child(
                 div()
                     .w_full()
                     .px(px(12.0))
-                    .py(px(10.0))
+                    .py(px(9.0))
                     .bg(t.panel_bg)
                     .border_b_1()
                     .border_color(t.border)
                     .flex()
                     .flex_col()
-                    .gap(px(8.0))
+                    .gap(px(6.0))
+                    // Row 1: Search input + Aa + History + Clear
                     .child(
                         div()
                             .w_full()
                             .flex()
                             .items_center()
-                            .gap(px(6.0))
+                            .gap(px(5.0))
                             .child(div().flex_1().min_w_0().child(search_input))
+                            .child(
+                                div()
+                                    .id("btn-toggle-case")
+                                    .flex_shrink_0()
+                                    .px(px(8.0))
+                                    .py(px(6.0))
+                                    .rounded(px(5.0))
+                                    .cursor(CursorStyle::PointingHand)
+                                    .bg(if case_sensitive {
+                                        t.accent_soft
+                                    } else {
+                                        t.card_bg
+                                    })
+                                    .border_1()
+                                    .border_color(if case_sensitive {
+                                        t.accent_border
+                                    } else {
+                                        t.border_subtle
+                                    })
+                                    .hover(move |s| s.bg(t.card_hover))
+                                    .text_size(px(11.5))
+                                    .font_weight(gpui::FontWeight::BOLD)
+                                    .text_color(if case_sensitive {
+                                        t.accent
+                                    } else {
+                                        t.text_secondary
+                                    })
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.toggle_case_sensitive(cx);
+                                    }))
+                                    .child("Aa"),
+                            )
+                            .child(
+                                div()
+                                    .id("btn-search-history")
+                                    .flex_shrink_0()
+                                    .px(px(8.0))
+                                    .py(px(6.0))
+                                    .rounded(px(5.0))
+                                    .cursor(CursorStyle::PointingHand)
+                                    .bg(if self.history_open {
+                                        t.accent_soft
+                                    } else {
+                                        t.card_bg
+                                    })
+                                    .border_1()
+                                    .border_color(if self.history_open {
+                                        t.accent_border
+                                    } else {
+                                        t.border_subtle
+                                    })
+                                    .hover(move |s| s.bg(t.card_hover))
+                                    .text_size(px(11.0))
+                                    .text_color(if self.history_open {
+                                        t.accent
+                                    } else {
+                                        t.text_secondary
+                                    })
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.syntax_help_open = false;
+                                        this.context_menu = None;
+                                        this.history_open = !this.history_open;
+                                        cx.notify();
+                                    }))
+                                    .child(if history_count > 0 {
+                                        format!("{} ({history_count})", loc.t("search.history"))
+                                    } else {
+                                        loc.t("search.history").to_string()
+                                    }),
+                            )
                             .when(query_non_empty, |el| {
                                 el.child(
                                     div()
@@ -2035,12 +2855,91 @@ impl MainView {
                                 )
                             }),
                     )
+                    // Row 2: Subtle click-to-insert syntax chips + Syntax Help popover trigger
+                    .child(
+                        div()
+                            .w_full()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap(px(6.0))
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .flex_wrap()
+                                    .gap(px(4.0))
+                                    .children(SYNTAX_CHIPS.into_iter().enumerate().map(
+                                        |(idx, (label, insert_str))| {
+                                            div()
+                                                .id(("syntax-chip", idx))
+                                                .flex_shrink_0()
+                                                .px(px(6.0))
+                                                .py(px(1.5))
+                                                .rounded(px(4.0))
+                                                .cursor(CursorStyle::PointingHand)
+                                                .bg(t.bar_bg)
+                                                .border_1()
+                                                .border_color(t.border)
+                                                .hover(move |s| {
+                                                    s.bg(t.card_hover).border_color(t.accent_border)
+                                                })
+                                                .text_size(px(10.0))
+                                                .text_color(t.text_muted)
+                                                .on_click(cx.listener(
+                                                    move |this, _, window, cx| {
+                                                        this.insert_syntax_chip(
+                                                            insert_str, window, cx,
+                                                        );
+                                                    },
+                                                ))
+                                                .child(label)
+                                        },
+                                    )),
+                            )
+                            .child(
+                                div()
+                                    .id("btn-syntax-help")
+                                    .flex_shrink_0()
+                                    .px(px(6.0))
+                                    .py(px(1.5))
+                                    .rounded(px(4.0))
+                                    .cursor(CursorStyle::PointingHand)
+                                    .bg(if self.syntax_help_open {
+                                        t.accent_soft
+                                    } else {
+                                        t.bar_bg
+                                    })
+                                    .border_1()
+                                    .border_color(if self.syntax_help_open {
+                                        t.accent_border
+                                    } else {
+                                        t.border
+                                    })
+                                    .hover(move |s| s.bg(t.card_hover))
+                                    .text_size(px(10.0))
+                                    .text_color(if self.syntax_help_open {
+                                        t.accent
+                                    } else {
+                                        t.text_muted
+                                    })
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.history_open = false;
+                                        this.context_menu = None;
+                                        this.syntax_help_open = !this.syntax_help_open;
+                                        cx.notify();
+                                    }))
+                                    .child(loc.t("search.syntax_help_btn")),
+                            ),
+                    )
+                    // Row 3: Scope tabs + Sort order pills + Hit count
                     .child(
                         div()
                             .flex()
                             .items_center()
                             .justify_between()
-                            .gap(px(8.0))
+                            .flex_wrap()
+                            .gap(px(6.0))
                             .child(
                                 div()
                                     .flex()
@@ -2069,18 +2968,69 @@ impl MainView {
                             )
                             .child(
                                 div()
-                                    .flex_shrink_0()
-                                    .text_size(px(11.0))
-                                    .text_color(t.text_muted)
-                                    .child(if self.is_searching {
-                                        loc.t("search.searching").to_string()
-                                    } else {
-                                        format!(
-                                            "{} {}",
-                                            self.results.len(),
-                                            loc.t("search.results_count")
-                                        )
-                                    }),
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(6.0))
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .items_center()
+                                            .gap(px(3.0))
+                                            .children(SortOrder::ALL.into_iter().map(|order| {
+                                                let active = current_sort == order;
+                                                div()
+                                                    .id(("sort-chip", order as usize))
+                                                    .flex_shrink_0()
+                                                    .px(px(6.0))
+                                                    .py(px(2.0))
+                                                    .rounded(px(4.0))
+                                                    .cursor(CursorStyle::PointingHand)
+                                                    .bg(if active {
+                                                        t.accent_soft
+                                                    } else {
+                                                        t.card_bg
+                                                    })
+                                                    .border_1()
+                                                    .border_color(if active {
+                                                        t.accent_border
+                                                    } else {
+                                                        t.border
+                                                    })
+                                                    .hover(move |s| s.bg(t.card_hover))
+                                                    .text_size(px(10.0))
+                                                    .font_weight(if active {
+                                                        gpui::FontWeight::SEMIBOLD
+                                                    } else {
+                                                        gpui::FontWeight::NORMAL
+                                                    })
+                                                    .text_color(if active {
+                                                        t.accent
+                                                    } else {
+                                                        t.text_muted
+                                                    })
+                                                    .on_click(cx.listener(
+                                                        move |this, _, _, cx| {
+                                                            this.set_sort_order(order, cx);
+                                                        },
+                                                    ))
+                                                    .child(loc.sort_label(order))
+                                            })),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex_shrink_0()
+                                            .text_size(px(11.0))
+                                            .text_color(t.text_muted)
+                                            .child(if self.is_searching {
+                                                loc.t("search.searching").to_string()
+                                            } else {
+                                                format!(
+                                                    "{} {}",
+                                                    self.results.len(),
+                                                    loc.t("search.results_count")
+                                                )
+                                            }),
+                                    ),
                             ),
                     )
                     .when_some(self.query_error.clone(), |el, err| {
@@ -2145,6 +3095,11 @@ impl MainView {
                                 let t = this.theme;
                                 let loc = this.loc();
                                 let selected_index = this.selected_index;
+                                let hl_re = this
+                                    .last_parsed_query
+                                    .highlight_regex
+                                    .as_ref()
+                                    .or(this.last_parsed_query.regex.as_ref());
                                 range
                                     .filter_map(|idx| {
                                         let hit = this.results.get(idx)?;
@@ -2155,7 +3110,12 @@ impl MainView {
                                             HitSource::Content => loc.t("search.source_body"),
                                             HitSource::Both => loc.t("search.source_both"),
                                         };
-                                        let snippet = hit.snippet.clone();
+                                        let styled_filename =
+                                            build_query_highlighted_text(&hit.filename, hl_re, t);
+                                        let styled_snippet = hit
+                                            .snippet
+                                            .as_deref()
+                                            .map(|s| build_query_highlighted_text(s, hl_re, t));
                                         let is_scanned = hit.is_scanned_pdf;
 
                                         Some(
@@ -2197,20 +3157,46 @@ impl MainView {
                                                                   ev: &gpui::ClickEvent,
                                                                   window,
                                                                   cx| {
+                                                                this.close_transient_popovers();
                                                                 window.focus(
                                                                     &this.list_focus_handle,
                                                                     cx,
                                                                 );
                                                                 this.select_index(idx, 0, cx);
+                                                                this.record_current_query_history(cx);
                                                                 if ev.click_count() >= 2 {
                                                                     this.open_selected_file(cx);
                                                                 }
                                                             },
                                                         ))
+                                                        .on_mouse_down(
+                                                            MouseButton::Right,
+                                                            cx.listener(
+                                                                move |this,
+                                                                      ev: &MouseDownEvent,
+                                                                      window,
+                                                                      cx| {
+                                                                    cx.stop_propagation();
+                                                                    this.history_open = false;
+                                                                    this.syntax_help_open = false;
+                                                                    window.focus(
+                                                                        &this.list_focus_handle,
+                                                                        cx,
+                                                                    );
+                                                                    this.select_index(idx, 0, cx);
+                                                                    this.context_menu =
+                                                                        Some(ContextMenuState {
+                                                                            hit_index: idx,
+                                                                            position: ev.position,
+                                                                        });
+                                                                    cx.notify();
+                                                                },
+                                                            ),
+                                                        )
                                                         .flex()
                                                         .flex_col()
                                                         .gap(px(2.5))
-                                                        // Top line: Badge + Filename + Source tag + preformatted Size
+                                                        // Top line: Badge + Highlighted Filename + Source tag + Size
                                                         .child(
                                                             div()
                                                                 .w_full()
@@ -2248,6 +3234,8 @@ impl MainView {
                                                                             div()
                                                                                 .flex_1()
                                                                                 .min_w_0()
+                                                                                .overflow_hidden()
+                                                                                .whitespace_nowrap()
                                                                                 .text_size(px(12.5))
                                                                                 .font_weight(
                                                                                     gpui::FontWeight::SEMIBOLD,
@@ -2255,10 +3243,8 @@ impl MainView {
                                                                                 .text_color(
                                                                                     t.text_primary,
                                                                                 )
-                                                                                .truncate()
                                                                                 .child(
-                                                                                    hit.filename
-                                                                                        .clone(),
+                                                                                    styled_filename,
                                                                                 ),
                                                                         ),
                                                                 )
@@ -2342,18 +3328,19 @@ impl MainView {
                                                                         ),
                                                                 ),
                                                         )
-                                                        // Optional third line: content snippet or scanned PDF indicator
-                                                        .when_some(snippet, |el, snip| {
+                                                        // Optional third line: highlighted content snippet or scanned PDF indicator
+                                                        .when_some(styled_snippet, |el, snip| {
                                                             el.child(
                                                                 div()
                                                                     .w_full()
+                                                                    .overflow_hidden()
+                                                                    .whitespace_nowrap()
                                                                     .px(px(6.0))
                                                                     .py(px(2.0))
                                                                     .rounded(px(4.0))
                                                                     .bg(t.bar_bg)
                                                                     .text_size(px(11.0))
                                                                     .text_color(t.text_secondary)
-                                                                    .truncate()
                                                                     .child(snip),
                                                             )
                                                         })
@@ -2946,13 +3933,478 @@ impl MainView {
     fn render_update_banner(&mut self, _cx: &mut Context<Self>) -> Option<gpui::AnyElement> {
         None
     }
+
+    fn render_context_menu(
+        &mut self,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> Option<gpui::AnyElement> {
+        let menu = self.context_menu?;
+        let hit = self.results.get(menu.hit_index)?.clone();
+        let t = self.theme;
+        let loc = self.loc();
+
+        let vp = window.viewport_size();
+        let vp_w = f32::from(vp.width).max(600.0);
+        let vp_h = f32::from(vp.height).max(400.0);
+        let menu_w = 252.0f32;
+        let menu_h = 264.0f32;
+        let x = f32::from(menu.position.x)
+            .min((vp_w - menu_w - 8.0).max(8.0))
+            .max(8.0);
+        let y = f32::from(menu.position.y)
+            .min((vp_h - menu_h - 8.0).max(8.0))
+            .max(8.0);
+
+        let has_snippet = hit.snippet.is_some();
+        let hit_open = hit.clone();
+        let hit_exp = hit.clone();
+        let hit_full = hit.clone();
+        let hit_name = hit.clone();
+        let hit_rel = hit.clone();
+        let hit_snip = hit.clone();
+        let hit_term = hit.clone();
+        let hit_edit = hit;
+
+        Some(
+            div()
+                .id("context-menu-backdrop")
+                .absolute()
+                .inset_0()
+                .occlude()
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(|this, _, _, cx| {
+                        cx.stop_propagation();
+                        this.context_menu = None;
+                        cx.notify();
+                    }),
+                )
+                .on_mouse_down(
+                    MouseButton::Right,
+                    cx.listener(|this, _, _, cx| {
+                        cx.stop_propagation();
+                        this.context_menu = None;
+                        cx.notify();
+                    }),
+                )
+                .child(
+                    div()
+                        .id("context-menu-card")
+                        .absolute()
+                        .left(px(x))
+                        .top(px(y))
+                        .w(px(menu_w))
+                        .py(px(5.0))
+                        .rounded(px(8.0))
+                        .bg(t.card_bg)
+                        .border_1()
+                        .border_color(t.border_subtle)
+                        .shadow_lg()
+                        .flex()
+                        .flex_col()
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                        .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
+                        .child(context_menu_item(
+                            "ctx-open",
+                            loc.t("ctx.open"),
+                            true,
+                            t,
+                            cx.listener(move |this, _, _, cx| {
+                                this.context_menu = None;
+                                this.open_path_async(hit_open.path.clone(), cx);
+                                cx.notify();
+                            }),
+                        ))
+                        .child(context_menu_item(
+                            "ctx-explorer",
+                            loc.t("ctx.explorer"),
+                            true,
+                            t,
+                            cx.listener(move |this, _, _, cx| {
+                                this.context_menu = None;
+                                if let Err(e) = win32::reveal_in_explorer(&hit_exp.path) {
+                                    this.show_toast(e, true, cx);
+                                }
+                                cx.notify();
+                            }),
+                        ))
+                        .child(menu_divider(t))
+                        .child(context_menu_item(
+                            "ctx-copy-full",
+                            loc.t("ctx.copy_full_path"),
+                            true,
+                            t,
+                            cx.listener(move |this, _, _, cx| {
+                                this.context_menu = None;
+                                this.copy_hit_full_path(&hit_full, cx);
+                            }),
+                        ))
+                        .child(context_menu_item(
+                            "ctx-copy-name",
+                            loc.t("ctx.copy_filename"),
+                            true,
+                            t,
+                            cx.listener(move |this, _, _, cx| {
+                                this.context_menu = None;
+                                this.copy_hit_filename(&hit_name, cx);
+                            }),
+                        ))
+                        .child(context_menu_item(
+                            "ctx-copy-rel",
+                            loc.t("ctx.copy_rel_path"),
+                            true,
+                            t,
+                            cx.listener(move |this, _, _, cx| {
+                                this.context_menu = None;
+                                this.copy_hit_rel_path(&hit_rel, cx);
+                            }),
+                        ))
+                        .child(context_menu_item(
+                            "ctx-copy-snip",
+                            loc.t("ctx.copy_snippet"),
+                            has_snippet,
+                            t,
+                            cx.listener(move |this, _, _, cx| {
+                                this.context_menu = None;
+                                this.copy_hit_snippet(&hit_snip, cx);
+                            }),
+                        ))
+                        .child(menu_divider(t))
+                        .child(context_menu_item(
+                            "ctx-terminal",
+                            loc.t("ctx.open_terminal"),
+                            true,
+                            t,
+                            cx.listener(move |this, _, _, cx| {
+                                this.context_menu = None;
+                                this.open_hit_terminal(&hit_term, cx);
+                            }),
+                        ))
+                        .child(context_menu_item(
+                            "ctx-editor",
+                            loc.t("ctx.open_editor"),
+                            true,
+                            t,
+                            cx.listener(move |this, _, _, cx| {
+                                this.context_menu = None;
+                                this.open_hit_in_editor(&hit_edit, cx);
+                            }),
+                        )),
+                )
+                .into_any_element(),
+        )
+    }
+
+    fn render_history_popover(
+        &mut self,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> Option<gpui::AnyElement> {
+        if !self.history_open {
+            return None;
+        }
+        let t = self.theme;
+        let loc = self.loc();
+        let history = self.settings.search_history.clone();
+        let vp_w = f32::from(window.viewport_size().width).max(600.0);
+        let card_w = 340.0f32;
+        let left_x = (self.settings.left_pane_width + 24.0).min((vp_w - card_w - 12.0).max(12.0));
+
+        Some(
+            div()
+                .id("history-popover-backdrop")
+                .absolute()
+                .inset_0()
+                .occlude()
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(|this, _, _, cx| {
+                        cx.stop_propagation();
+                        this.history_open = false;
+                        cx.notify();
+                    }),
+                )
+                .child(
+                    div()
+                        .id("history-popover-card")
+                        .absolute()
+                        .left(px(left_x))
+                        .top(px(90.0))
+                        .w(px(card_w))
+                        .max_h(px(340.0))
+                        .rounded(px(8.0))
+                        .bg(t.card_bg)
+                        .border_1()
+                        .border_color(t.border_subtle)
+                        .shadow_lg()
+                        .flex()
+                        .flex_col()
+                        .overflow_hidden()
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                        .child(
+                            div()
+                                .px(px(10.0))
+                                .py(px(7.0))
+                                .bg(t.bar_bg)
+                                .border_b_1()
+                                .border_color(t.border)
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .child(section_title(loc.t("search.history"), t))
+                                .when(!history.is_empty(), |el| {
+                                    el.child(
+                                        div()
+                                            .id("btn-history-clear")
+                                            .px(px(6.0))
+                                            .py(px(2.0))
+                                            .rounded(px(4.0))
+                                            .cursor(CursorStyle::PointingHand)
+                                            .bg(t.danger_bg)
+                                            .text_size(px(10.0))
+                                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                                            .text_color(t.danger)
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.clear_search_history(cx);
+                                            }))
+                                            .child(loc.t("search.history_clear")),
+                                    )
+                                }),
+                        )
+                        .child(if history.is_empty() {
+                            div()
+                                .p(px(12.0))
+                                .text_size(px(11.5))
+                                .text_color(t.text_muted)
+                                .child(loc.t("search.history_empty"))
+                                .into_any_element()
+                        } else {
+                            div()
+                                .id("history-popover-list")
+                                .max_h(px(290.0))
+                                .overflow_y_scroll()
+                                .p(px(4.0))
+                                .flex()
+                                .flex_col()
+                                .gap(px(2.0))
+                                .children(history.into_iter().enumerate().map(|(idx, q)| {
+                                    let q_apply = q.clone();
+                                    div()
+                                        .id(("hist-item", idx))
+                                        .w_full()
+                                        .px(px(8.0))
+                                        .py(px(5.0))
+                                        .rounded(px(5.0))
+                                        .cursor(CursorStyle::PointingHand)
+                                        .hover(move |s| s.bg(t.card_hover))
+                                        .text_size(px(11.5))
+                                        .text_color(t.text_primary)
+                                        .truncate()
+                                        .on_click(cx.listener(move |this, _, window, cx| {
+                                            this.apply_history_query(q_apply.clone(), window, cx);
+                                        }))
+                                        .child(q)
+                                }))
+                                .into_any_element()
+                        }),
+                )
+                .into_any_element(),
+        )
+    }
+
+    fn render_syntax_help_popover(
+        &mut self,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> Option<gpui::AnyElement> {
+        if !self.syntax_help_open {
+            return None;
+        }
+        let t = self.theme;
+        let loc = self.loc();
+        let is_ja = self.settings.language == crate::i18n::Language::Ja;
+        let vp_w = f32::from(window.viewport_size().width).max(600.0);
+        let card_w = 380.0f32;
+        let left_x = (self.settings.left_pane_width + 24.0).min((vp_w - card_w - 12.0).max(12.0));
+
+        let rows: [(&str, &str); 8] = if is_ja {
+            [
+                ("a b", "AND 検索（両方を含む）"),
+                ("a | b / a OR b", "OR 検索（いずれかを含む）"),
+                ("-draft", "除外検索（語を含まない）"),
+                ("\"exact phrase\"", "フレーズ完全一致"),
+                ("ext:pdf,docx", "拡張子フィルタ"),
+                ("path:src / dir:rev4", "パス部分一致フィルタ"),
+                ("size:>10mb / <500kb", "サイズ条件 (b/kb/mb/gb)"),
+                ("modified:7d / 24h / today / >2026-01-01", "更新日時フィルタ"),
+            ]
+        } else {
+            [
+                ("a b", "AND search (contains both)"),
+                ("a | b / a OR b", "OR search (either clause)"),
+                ("-draft", "Exclude term"),
+                ("\"exact phrase\"", "Exact phrase match"),
+                ("ext:pdf,docx", "Extension filter"),
+                ("path:src / dir:rev4", "Path substring filter"),
+                ("size:>10mb / <500kb", "File size filter (b/kb/mb/gb)"),
+                ("modified:7d / 24h / today / >2026-01-01", "Modified date filter"),
+            ]
+        };
+
+        Some(
+            div()
+                .id("syntax-help-backdrop")
+                .absolute()
+                .inset_0()
+                .occlude()
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(|this, _, _, cx| {
+                        cx.stop_propagation();
+                        this.syntax_help_open = false;
+                        cx.notify();
+                    }),
+                )
+                .child(
+                    div()
+                        .id("syntax-help-card")
+                        .absolute()
+                        .left(px(left_x))
+                        .top(px(116.0))
+                        .w(px(card_w))
+                        .rounded(px(8.0))
+                        .bg(t.card_bg)
+                        .border_1()
+                        .border_color(t.border_subtle)
+                        .shadow_lg()
+                        .flex()
+                        .flex_col()
+                        .overflow_hidden()
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                        .child(
+                            div()
+                                .px(px(10.0))
+                                .py(px(7.0))
+                                .bg(t.bar_bg)
+                                .border_b_1()
+                                .border_color(t.border)
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .child(section_title(loc.t("search.syntax_help_title"), t))
+                                .child(toolbar_btn(
+                                    "syntax-help-close",
+                                    "×",
+                                    t,
+                                    cx.listener(|this, _, _, cx| {
+                                        this.syntax_help_open = false;
+                                        cx.notify();
+                                    }),
+                                )),
+                        )
+                        .child(
+                            div()
+                                .p(px(10.0))
+                                .flex()
+                                .flex_col()
+                                .gap(px(5.0))
+                                .children(rows.into_iter().map(|(syntax, desc)| {
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .justify_between()
+                                        .gap(px(8.0))
+                                        .text_size(px(11.0))
+                                        .child(
+                                            div()
+                                                .flex_shrink_0()
+                                                .px(px(5.0))
+                                                .py(px(1.5))
+                                                .rounded(px(4.0))
+                                                .bg(t.bar_bg)
+                                                .border_1()
+                                                .border_color(t.border)
+                                                .font_weight(gpui::FontWeight::SEMIBOLD)
+                                                .text_color(t.accent)
+                                                .child(syntax),
+                                        )
+                                        .child(
+                                            div()
+                                                .flex_1()
+                                                .min_w_0()
+                                                .text_color(t.text_secondary)
+                                                .child(desc),
+                                        )
+                                })),
+                        ),
+                )
+                .into_any_element(),
+        )
+    }
+
+    fn render_splitter(&self, is_left: bool, cx: &mut Context<Self>) -> gpui::AnyElement {
+        let t = self.theme;
+        let is_dragging = matches!(
+            (is_left, self.active_resize),
+            (true, Some(ResizeDrag::LeftPane { .. })) | (false, Some(ResizeDrag::RightPane { .. }))
+        );
+        let id = if is_left {
+            "splitter-left"
+        } else {
+            "splitter-right"
+        };
+
+        div()
+            .id(id)
+            .w(px(5.0))
+            .flex_shrink_0()
+            .h_full()
+            .cursor(CursorStyle::ResizeLeftRight)
+            .bg(if is_dragging { t.accent_soft } else { t.bg })
+            .hover(move |s| s.bg(t.accent_soft))
+            .flex()
+            .items_center()
+            .justify_center()
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(move |this, ev: &MouseDownEvent, _, cx| {
+                    cx.stop_propagation();
+                    let start_x = f32::from(ev.position.x);
+                    this.active_resize = Some(if is_left {
+                        ResizeDrag::LeftPane {
+                            start_x,
+                            start_width: this.settings.left_pane_width,
+                        }
+                    } else {
+                        ResizeDrag::RightPane {
+                            start_x,
+                            start_width: this.settings.right_pane_width,
+                        }
+                    });
+                    cx.notify();
+                }),
+            )
+            .child(
+                div()
+                    .w(px(1.0))
+                    .h_full()
+                    .bg(if is_dragging { t.accent } else { t.border }),
+            )
+            .into_any_element()
+    }
 }
 
 impl Render for MainView {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let t = self.theme;
         let loc = self.loc();
         let selected_hit = self.selected_hit().cloned();
+        let vp_w = f32::from(window.viewport_size().width);
+        self.settings
+            .clamp_pane_widths(vp_w, CENTER_PANE_MIN_WIDTH);
+        let right_collapsed = self.settings.right_pane_collapsed;
+        let right_width = self.settings.right_pane_width;
 
         let palette_items = if self.palette.open {
             self.build_palette_items()
@@ -2993,38 +4445,57 @@ impl Render for MainView {
         );
 
         let settings_overlay = self.render_settings_modal(cx);
+        let context_menu_overlay = self.render_context_menu(window, cx);
+        let history_overlay = self.render_history_popover(window, cx);
+        let syntax_help_overlay = self.render_syntax_help_popover(window, cx);
 
-        let preview_pane = render_preview_pane(
-            selected_hit.as_ref(),
-            &self.preview,
-            t,
-            loc,
-            |this: &mut Self, _, cx| this.open_selected_file(cx),
-            |this: &mut Self, _, cx| this.reveal_selected_in_explorer(cx),
-            |this: &mut Self, _, cx| this.copy_selected_path(cx),
-            |this: &mut Self, _, cx| {
-                this.preview.jump_match(-1);
-                cx.notify();
-            },
-            |this: &mut Self, _, cx| {
-                this.preview.jump_match(1);
-                cx.notify();
-            },
-            |this: &mut Self, _, cx| {
-                this.preview.expand_window_before();
-                cx.notify();
-            },
-            |this: &mut Self, _, cx| {
-                this.preview.expand_window_after();
-                cx.notify();
-            },
-            |this: &mut Self, mode, _, cx| this.set_pdf_preview_mode(mode, cx),
-            |this: &mut Self, _, cx| this.step_pdf_page(-1, cx),
-            |this: &mut Self, _, cx| this.step_pdf_page(1, cx),
-            cx,
-        );
+        let preview_pane = if right_collapsed {
+            None
+        } else {
+            Some(render_preview_pane(
+                selected_hit.as_ref(),
+                &self.preview,
+                right_width,
+                &self.preview_focus_handle,
+                t,
+                loc,
+                |this: &mut Self, _, cx| this.open_selected_file(cx),
+                |this: &mut Self, _, cx| this.reveal_selected_in_explorer(cx),
+                |this: &mut Self, _, cx| this.copy_selected_path(cx),
+                |this: &mut Self, _, cx| this.jump_match_or_pdf_hit(-1, cx),
+                |this: &mut Self, _, cx| this.jump_match_or_pdf_hit(1, cx),
+                |this: &mut Self, _, cx| {
+                    this.preview.expand_window_before();
+                    cx.notify();
+                },
+                |this: &mut Self, _, cx| {
+                    this.preview.expand_window_after();
+                    cx.notify();
+                },
+                |this: &mut Self, mode, _, cx| this.set_pdf_preview_mode(mode, cx),
+                |this: &mut Self, _, cx| this.step_pdf_page(-1, cx),
+                |this: &mut Self, _, cx| this.step_pdf_page(1, cx),
+                |this: &mut Self, page_idx, _, cx| this.jump_pdf_to_page(page_idx, cx),
+                |this: &mut Self, zoom, _, cx| this.set_pdf_zoom(zoom, cx),
+                |this: &mut Self, zoom_in, _, cx| {
+                    let next = if zoom_in {
+                        this.preview.pdf_zoom.zoom_in()
+                    } else {
+                        this.preview.pdf_zoom.zoom_out()
+                    };
+                    this.set_pdf_zoom(next, cx);
+                },
+                cx,
+            ))
+        };
 
         let update_banner = self.render_update_banner(cx);
+        let left_splitter = self.render_splitter(true, cx);
+        let right_splitter = if right_collapsed {
+            None
+        } else {
+            Some(self.render_splitter(false, cx))
+        };
 
         div()
             .id("app-root")
@@ -3037,6 +4508,58 @@ impl Render for MainView {
             .flex()
             .flex_col()
             .overflow_hidden()
+            .on_mouse_move(cx.listener(|this, ev: &MouseMoveEvent, window, cx| {
+                let Some(drag) = this.active_resize else {
+                    return;
+                };
+                let cur_x = f32::from(ev.position.x);
+                let win_w = f32::from(window.viewport_size().width).max(920.0);
+                match drag {
+                    ResizeDrag::LeftPane {
+                        start_x,
+                        start_width,
+                    } => {
+                        let right_used = if this.settings.right_pane_collapsed {
+                            5.0
+                        } else {
+                            this.settings.right_pane_width + 10.0
+                        };
+                        let max_allowed = (win_w - CENTER_PANE_MIN_WIDTH - right_used)
+                            .clamp(MIN_LEFT_PANE_WIDTH, MAX_LEFT_PANE_WIDTH);
+                        this.settings.left_pane_width = (start_width + (cur_x - start_x))
+                            .clamp(MIN_LEFT_PANE_WIDTH, max_allowed);
+                    }
+                    ResizeDrag::RightPane {
+                        start_x,
+                        start_width,
+                    } => {
+                        let max_allowed =
+                            (win_w - CENTER_PANE_MIN_WIDTH - this.settings.left_pane_width - 10.0)
+                                .clamp(MIN_RIGHT_PANE_WIDTH, MAX_RIGHT_PANE_WIDTH);
+                        this.settings.right_pane_width = (start_width - (cur_x - start_x))
+                            .clamp(MIN_RIGHT_PANE_WIDTH, max_allowed);
+                    }
+                }
+                cx.notify();
+            }))
+            .on_mouse_up(
+                MouseButton::Left,
+                cx.listener(|this, _, _, cx| {
+                    if this.active_resize.take().is_some() {
+                        this.persist_settings();
+                        cx.notify();
+                    }
+                }),
+            )
+            .on_mouse_up_out(
+                MouseButton::Left,
+                cx.listener(|this, _, _, cx| {
+                    if this.active_resize.take().is_some() {
+                        this.persist_settings();
+                        cx.notify();
+                    }
+                }),
+            )
             .on_action(cx.listener(|this, _: &ToggleCommandPalette, window, cx| {
                 if this.palette.open {
                     this.close_palette(window, cx);
@@ -3054,6 +4577,33 @@ impl Render for MainView {
             .on_action(cx.listener(|this, _: &AddFolderAction, window, cx| {
                 if !this.is_modal_blocking() {
                     this.add_folder_dialog(window, cx);
+                }
+            }))
+            .on_action(cx.listener(|this, _: &TogglePreviewPane, _, cx| {
+                if !this.is_modal_blocking() {
+                    this.toggle_preview_pane(cx);
+                }
+            }))
+            .on_action(cx.listener(|this, _: &FocusLeftPane, window, cx| {
+                if !this.is_modal_blocking() {
+                    window.focus(&this.left_focus_handle, cx);
+                    cx.notify();
+                }
+            }))
+            .on_action(cx.listener(|this, _: &FocusResultsPane, window, cx| {
+                if !this.is_modal_blocking() {
+                    window.focus(&this.list_focus_handle, cx);
+                    cx.notify();
+                }
+            }))
+            .on_action(cx.listener(|this, _: &FocusPreviewPane, window, cx| {
+                if !this.is_modal_blocking() {
+                    if this.settings.right_pane_collapsed {
+                        this.settings.right_pane_collapsed = false;
+                        this.persist_settings();
+                    }
+                    window.focus(&this.preview_focus_handle, cx);
+                    cx.notify();
                 }
             }))
             .on_action(cx.listener(|this, _: &SelectPrevResult, _, cx| {
@@ -3079,14 +4629,12 @@ impl Render for MainView {
             }))
             .on_action(cx.listener(|this, _: &JumpNextMatch, _, cx| {
                 if !this.is_modal_blocking() {
-                    this.preview.jump_match(1);
-                    cx.notify();
+                    this.jump_match_or_pdf_hit(1, cx);
                 }
             }))
             .on_action(cx.listener(|this, _: &JumpPrevMatch, _, cx| {
                 if !this.is_modal_blocking() {
-                    this.preview.jump_match(-1);
-                    cx.notify();
+                    this.jump_match_or_pdf_hit(-1, cx);
                 }
             }))
             .on_action(cx.listener(|this, _: &PdfPrevPage, _, cx| {
@@ -3100,7 +4648,18 @@ impl Render for MainView {
                 }
             }))
             .on_action(cx.listener(|this, _: &DismissOverlay, window, cx| {
-                if this.palette.open {
+                if this.context_menu.take().is_some() {
+                    cx.notify();
+                } else if this.history_open {
+                    this.history_open = false;
+                    cx.notify();
+                } else if this.syntax_help_open {
+                    this.syntax_help_open = false;
+                    cx.notify();
+                } else if this.preset_input_open {
+                    this.preset_input_open = false;
+                    cx.notify();
+                } else if this.palette.open {
                     this.close_palette(window, cx);
                 } else if this.settings_open {
                     this.settings_open = false;
@@ -3140,7 +4699,7 @@ impl Render for MainView {
                         .child(toast.message),
                 )
             })
-            // 3. Main 3-Pane Body
+            // 3. Main 3-Pane Body with drag-resize splitters
             .child(
                 div()
                     .flex_1()
@@ -3149,10 +4708,15 @@ impl Render for MainView {
                     .flex()
                     .overflow_hidden()
                     .child(self.render_left_pane(cx))
+                    .child(left_splitter)
                     .child(self.render_center_pane(cx))
-                    .child(preview_pane),
+                    .children(right_splitter)
+                    .children(preview_pane),
             )
             // 4. Overlays (all .occlude())
+            .children(history_overlay)
+            .children(syntax_help_overlay)
+            .children(context_menu_overlay)
             .children(palette_overlay)
             .children(settings_overlay)
             .when(self.is_dialog_open, |el| {
@@ -3167,6 +4731,47 @@ impl Render for MainView {
                 )
             })
     }
+}
+
+fn truncate_chars(s: &str, max_chars: usize) -> String {
+    let mut chars = s.chars();
+    let taken: String = chars.by_ref().take(max_chars).collect();
+    if chars.next().is_some() {
+        format!("{taken}…")
+    } else {
+        taken
+    }
+}
+
+fn menu_divider(t: Theme) -> impl IntoElement {
+    div()
+        .my(px(4.0))
+        .mx(px(8.0))
+        .h(px(1.0))
+        .bg(t.border)
+}
+
+fn context_menu_item(
+    id: &'static str,
+    label: &'static str,
+    enabled: bool,
+    t: Theme,
+    on_click: impl Fn(&gpui::ClickEvent, &mut Window, &mut App) + 'static,
+) -> impl IntoElement {
+    div()
+        .id(id)
+        .w_full()
+        .px(px(10.0))
+        .py(px(5.5))
+        .text_size(px(11.5))
+        .text_color(if enabled { t.text_primary } else { t.text_muted })
+        .when(enabled, |el| {
+            el.cursor(CursorStyle::PointingHand)
+                .hover(move |s| s.bg(t.card_hover))
+                .on_click(on_click)
+        })
+        .when(!enabled, |el| el.opacity(0.45))
+        .child(label)
 }
 
 fn folder_display_name(path: &Path) -> String {

@@ -114,6 +114,28 @@ pub enum SearchScope {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum SortOrder {
+    #[default]
+    #[serde(rename = "relevance", alias = "Relevance")]
+    Relevance,
+    #[serde(rename = "modified", alias = "ModifiedDesc")]
+    ModifiedDesc,
+    #[serde(rename = "size", alias = "SizeDesc")]
+    SizeDesc,
+    #[serde(rename = "name", alias = "NameAsc")]
+    NameAsc,
+}
+
+impl SortOrder {
+    pub const ALL: [SortOrder; 4] = [
+        SortOrder::Relevance,
+        SortOrder::ModifiedDesc,
+        SortOrder::SizeDesc,
+        SortOrder::NameAsc,
+    ];
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub enum DateFilter {
     #[default]
     Any,
@@ -149,6 +171,7 @@ pub enum SizeFilter {
 }
 
 impl SizeFilter {
+    #[allow(dead_code)]
     pub fn matches(self, size_bytes: u64) -> bool {
         const MB: u64 = 1024 * 1024;
         match self {
@@ -258,6 +281,14 @@ pub struct IndexStats {
     pub total_files: usize,
     pub indexed_docs: usize,
     pub db_size_bytes: u64,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct IndexProgress {
+    pub processed: usize,
+    pub total: usize,
+    pub current_file: String,
+    pub stats: IndexStats,
 }
 
 #[derive(Debug, Clone)]

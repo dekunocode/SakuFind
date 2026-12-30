@@ -107,12 +107,21 @@ pub fn system_locale_name() -> String {
 }
 
 /// Opens a file with its Windows default associated application via `ShellExecuteW`.
+/// Initializes COM (STA) for the duration of the call when invoked on a background worker thread.
 pub fn open_with_default_app(path: &Path) -> Result<(), String> {
     #[cfg(target_os = "windows")]
     {
+        use std::ffi::c_void;
         use std::os::windows::ffi::OsStrExt;
         const SW_SHOWNORMAL: i32 = 1;
+        const COINIT_APARTMENTTHREADED: u32 = 0x2;
+        const COINIT_DISABLE_OLE1DDE: u32 = 0x4;
 
+        #[link(name = "ole32")]
+        unsafe extern "system" {
+            fn CoInitializeEx(pv_reserved: *mut c_void, dw_co_init: u32) -> i32;
+            fn CoUninitialize();
+        }
         #[link(name = "shell32")]
         unsafe extern "system" {
             fn ShellExecuteW(
@@ -138,14 +147,22 @@ pub fn open_with_default_app(path: &Path) -> Result<(), String> {
                 .collect()
         });
         let ret = unsafe {
-            ShellExecuteW(
+            let hr = CoInitializeEx(
+                std::ptr::null_mut(),
+                COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE,
+            );
+            let res = ShellExecuteW(
                 0,
                 op.as_ptr(),
                 file.as_ptr(),
                 std::ptr::null(),
                 dir.as_ref().map_or(std::ptr::null(), |d| d.as_ptr()),
                 SW_SHOWNORMAL,
-            )
+            );
+            if hr >= 0 {
+                CoUninitialize();
+            }
+            res
         };
         if ret > 32 {
             Ok(())
@@ -178,6 +195,80 @@ pub fn reveal_in_explorer(path: &Path) -> Result<(), String> {
     #[cfg(not(target_os = "windows"))]
     {
         let _ = path;
+        Err("Not supported on non-Windows platforms".to_string())
+    }
+}
+
+/// Opens the parent directory of `path` in Windows Terminal (`wt.exe -d <dir>`),
+/// falling back to `cmd.exe` if Windows Terminal is not installed.
+pub fn open_folder_in_terminal(path: &Path) -> Result<(), String> {
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+        let dir = if path.is_dir() {
+            path
+        } else {
+            path.parent().unwrap_or(path)
+        };
+        let raw = dir.to_string_lossy();
+        let clean = raw.strip_prefix(r"\\?\").unwrap_or(&raw);
+
+        if std::process::Command::new("wt.exe")
+            .arg("-d")
+            .arg(clean)
+            .spawn()
+            .is_ok()
+        {
+            return Ok(());
+        }
+
+        std::process::Command::new("cmd.exe")
+            .args(["/C", "start", "", "cmd.exe", "/K"])
+            .raw_arg(format!("cd /d \"{clean}\""))
+            .creation_flags(CREATE_NO_WINDOW)
+            .spawn()
+            .map(|_| ())
+            .map_err(|e| format!("terminal launch failed: {e}"))
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = path;
+        Err("Not supported on non-Windows platforms".to_string())
+    }
+}
+
+/// Opens `path` at an optional 1-based line number in VS Code (`code -g <path>:<line>`).
+/// Returns a clean error message (never panics or crashes) if VS Code is not installed.
+pub fn open_in_external_editor(path: &Path, line: Option<usize>) -> Result<(), String> {
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+        let raw = path.to_string_lossy();
+        let clean = raw.strip_prefix(r"\\?\").unwrap_or(&raw);
+        let target = match line {
+            Some(l) if l > 0 => format!("{clean}:{l}"),
+            _ => clean.to_string(),
+        };
+
+        for bin in ["code.cmd", "code"] {
+            if std::process::Command::new(bin)
+                .args(["-g", &target])
+                .creation_flags(CREATE_NO_WINDOW)
+                .spawn()
+                .is_ok()
+            {
+                return Ok(());
+            }
+        }
+        Err("VS Code ('code') is not found in PATH".to_string())
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = (path, line);
         Err("Not supported on non-Windows platforms".to_string())
     }
 }

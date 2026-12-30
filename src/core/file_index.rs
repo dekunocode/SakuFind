@@ -468,6 +468,11 @@ impl FileIndex {
     }
 
     #[inline]
+    fn fname_bytes(&self, i: usize) -> &[u8] {
+        self.fname_str(i).as_bytes()
+    }
+
+    #[inline]
     fn fname_lc_bytes(&self, i: usize) -> &[u8] {
         let rel = self.rel_lc_bytes(i);
         let start = self.fname_lc_start[i] as usize;
@@ -550,21 +555,40 @@ impl FileIndex {
         let now_secs = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map_or(0, |d| d.as_secs() as i64);
-        let mtime_cutoff = query.date_filter.cutoff_unix_secs(now_secs);
-        let size_filter = query.size_filter;
+        let (mtime_min, mtime_max) = query.resolved_mtime_bounds(now_secs);
+        let (size_min, size_max) = query.resolved_size_bounds();
+        if let (Some(lo), Some(hi)) = (size_min, size_max)
+            && lo > hi
+        {
+            return Vec::new();
+        }
+        if let (Some(lo), Some(hi)) = (mtime_min, mtime_max)
+            && lo > hi
+        {
+            return Vec::new();
+        }
 
         // Build SIMD memmem finders once for the query
-        let inc_finders: Vec<Finder<'_>> = query
-            .include_terms
+        let inc_group_finders: Vec<Vec<Finder<'_>>> = query
+            .include_groups
             .iter()
-            .map(|t| Finder::new(t.as_bytes()))
+            .map(|group| group.iter().map(|t| Finder::new(t.as_bytes())).collect())
             .collect();
         let excl_finders: Vec<Finder<'_>> = query
             .exclude_terms
             .iter()
             .map(|t| Finder::new(t.as_bytes()))
             .collect();
-        let first_inc_bytes = query.include_terms.first().map(|s| s.as_bytes());
+        let path_finders: Vec<Finder<'_>> = query
+            .path_filters
+            .iter()
+            .map(|p| Finder::new(p.as_bytes()))
+            .collect();
+        let first_inc_bytes = query
+            .include_groups
+            .first()
+            .and_then(|g| g.first())
+            .map(|s| s.as_bytes());
 
         let ctx = ScanCtx {
             allowed_roots: &allowed_roots,
@@ -572,11 +596,15 @@ impl FileIndex {
             allowed_exts: &allowed_exts,
             has_ext_filter,
             kind_filter,
-            mtime_cutoff,
-            size_filter,
+            mtime_min,
+            mtime_max,
+            size_min,
+            size_max,
+            case_sensitive: query.case_sensitive,
             regex: query.regex.as_ref(),
-            inc_finders: &inc_finders,
+            inc_group_finders: &inc_group_finders,
             excl_finders: &excl_finders,
+            path_finders: &path_finders,
             first_inc_bytes,
             has_text_criteria: query.has_text_criteria(),
         };
@@ -677,13 +705,31 @@ impl FileIndex {
             if ctx.has_ext_filter && !ctx.allowed_exts.contains(&ext_ids[i]) {
                 continue;
             }
-            if let Some(cut) = ctx.mtime_cutoff
-                && mtimes[i] < cut
+            if let Some(min_t) = ctx.mtime_min
+                && mtimes[i] < min_t
             {
                 continue;
             }
-            if !ctx.size_filter.matches(sizes[i]) {
+            if let Some(max_t) = ctx.mtime_max
+                && mtimes[i] > max_t
+            {
                 continue;
+            }
+            if let Some(min_s) = ctx.size_min
+                && sizes[i] < min_s
+            {
+                continue;
+            }
+            if let Some(max_s) = ctx.size_max
+                && sizes[i] > max_s
+            {
+                continue;
+            }
+            if !ctx.path_finders.is_empty() {
+                let rel_lc = self.rel_lc_bytes(i);
+                if !ctx.path_finders.iter().all(|f| f.find(rel_lc).is_some()) {
+                    continue;
+                }
             }
 
             // 2. Text matching (SIMD memmem or precompiled Regex)
@@ -698,47 +744,69 @@ impl FileIndex {
                     75
                 }
             } else if ctx.has_text_criteria {
-                let rel_lc = self.rel_lc_bytes(i);
-                let mut ok = true;
-                for finder in ctx.inc_finders {
-                    if finder.find(rel_lc).is_none() {
-                        ok = false;
-                        break;
+                let rel_hay = if ctx.case_sensitive {
+                    self.rel_bytes(i)
+                } else {
+                    self.rel_lc_bytes(i)
+                };
+
+                // Fast path for single AND group vs OR-of-AND groups
+                let matched_group_idx = if ctx.inc_group_finders.len() == 1 {
+                    let group = &ctx.inc_group_finders[0];
+                    if group.iter().all(|f| f.find(rel_hay).is_some()) {
+                        Some(0usize)
+                    } else {
+                        None
                     }
-                }
-                if !ok {
+                } else {
+                    ctx.inc_group_finders
+                        .iter()
+                        .position(|group| !group.is_empty() && group.iter().all(|f| f.find(rel_hay).is_some()))
+                };
+
+                let Some(g_idx) = matched_group_idx else {
                     continue;
-                }
+                };
+                let mut excluded = false;
                 for finder in ctx.excl_finders {
-                    if finder.find(rel_lc).is_some() {
-                        ok = false;
+                    if finder.find(rel_hay).is_some() {
+                        excluded = true;
                         break;
                     }
                 }
-                if !ok {
+                if excluded {
                     continue;
                 }
 
                 // Rank filename matches above directory-only matches
-                let fname_lc = self.fname_lc_bytes(i);
-                let mut s = if let Some(first) = ctx.first_inc_bytes {
-                    if fname_lc == first {
+                let fname_hay = if ctx.case_sensitive {
+                    self.fname_bytes(i)
+                } else {
+                    self.fname_lc_bytes(i)
+                };
+                let matched_group = &ctx.inc_group_finders[g_idx];
+                let mut s = if g_idx == 0
+                    && let Some(first) = ctx.first_inc_bytes
+                {
+                    if fname_hay == first {
                         120
-                    } else if fname_lc.starts_with(first) {
+                    } else if fname_hay.starts_with(first) {
                         100
-                    } else if ctx.inc_finders[0].find(fname_lc).is_some() {
+                    } else if matched_group[0].find(fname_hay).is_some() {
                         85
                     } else {
                         70
                     }
+                } else if matched_group.iter().any(|f| f.find(fname_hay).is_some()) {
+                    85
                 } else {
-                    80
+                    70
                 };
-                if ctx.inc_finders.len() > 1
+                if matched_group.len() > 1
                     && s >= 85
-                    && ctx.inc_finders[1..]
+                    && matched_group[1..]
                         .iter()
-                        .all(|f| f.find(fname_lc).is_some())
+                        .all(|f| f.find(fname_hay).is_some())
                 {
                     s += 5;
                 }
@@ -746,8 +814,12 @@ impl FileIndex {
             } else {
                 // Empty query: still honor `-exclude` terms
                 if !ctx.excl_finders.is_empty() {
-                    let rel_lc = self.rel_lc_bytes(i);
-                    if ctx.excl_finders.iter().any(|f| f.find(rel_lc).is_some()) {
+                    let rel_hay = if ctx.case_sensitive {
+                        self.rel_bytes(i)
+                    } else {
+                        self.rel_lc_bytes(i)
+                    };
+                    if ctx.excl_finders.iter().any(|f| f.find(rel_hay).is_some()) {
                         continue;
                     }
                 }
@@ -776,11 +848,15 @@ struct ScanCtx<'a> {
     allowed_exts: &'a [u16],
     has_ext_filter: bool,
     kind_filter: Option<u8>,
-    mtime_cutoff: Option<i64>,
-    size_filter: crate::core::types::SizeFilter,
+    mtime_min: Option<i64>,
+    mtime_max: Option<i64>,
+    size_min: Option<u64>,
+    size_max: Option<u64>,
+    case_sensitive: bool,
     regex: Option<&'a regex::Regex>,
-    inc_finders: &'a [Finder<'a>],
+    inc_group_finders: &'a [Vec<Finder<'a>>],
     excl_finders: &'a [Finder<'a>],
+    path_finders: &'a [Finder<'a>],
     first_inc_bytes: Option<&'a [u8]>,
     has_text_criteria: bool,
 }
@@ -988,6 +1064,105 @@ mod tests {
         idx.compact();
         assert_eq!(idx.len(), 1);
         assert_eq!(idx.slot_count(), 1);
+    }
+
+    #[test]
+    fn extended_syntax_or_path_size_modified_and_case_sensitive_on_file_index() {
+        use crate::core::search::parse_query_with_options;
+
+        let mut idx = FileIndex::with_capacity(8);
+        let root = PathBuf::from(r"C:\Work");
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_secs() as i64;
+
+        let make_rec = |rel: &str, size: u64, mtime: i64| {
+            let full = join_root_and_rel(&root.to_string_lossy(), rel);
+            let ext = full
+                .extension()
+                .and_then(|s| s.to_str())
+                .unwrap_or_default()
+                .to_ascii_lowercase();
+            FileIndexRecord {
+                root_key: normalize_path_key(&root),
+                root_display: root.to_string_lossy().to_string(),
+                path_key: normalize_path_key(&full),
+                rel_path: rel.to_string(),
+                kind: FileKind::from_path(&full),
+                ext,
+                size,
+                mtime_secs: mtime,
+                is_scanned_pdf: false,
+                has_content: true,
+            }
+        };
+
+        idx.upsert(&make_rec("hw/rev4/PowerSpec.pdf", 12 * 1024 * 1024, now - 3600));
+        idx.upsert(&make_rec("hw/rev3/power_old.pdf", 200 * 1024, now - 20 * 86_400));
+        idx.upsert(&make_rec("sw/ThermalCtrl.rs", 150 * 1024, now - 2 * 86_400));
+
+        let cancel = AtomicBool::new(false);
+
+        // OR query
+        let q_or = parse_query(
+            "powerspec | thermalctrl",
+            false,
+            SearchScope::Filename,
+            FileKind::All,
+            DateFilter::Any,
+            SizeFilter::Any,
+            "",
+        )
+        .unwrap();
+        let hits_or = idx.search(std::slice::from_ref(&root), &q_or, &cancel, 20);
+        assert_eq!(hits_or.len(), 2);
+
+        // path: + size:>10mb + modified:7d
+        let q_meta = parse_query(
+            "path:hw/rev4 size:>10mb modified:7d",
+            false,
+            SearchScope::Filename,
+            FileKind::All,
+            DateFilter::Any,
+            SizeFilter::Any,
+            "",
+        )
+        .unwrap();
+        let hits_meta = idx.search(std::slice::from_ref(&root), &q_meta, &cancel, 20);
+        assert_eq!(hits_meta.len(), 1);
+        assert_eq!(hits_meta[0].filename, "PowerSpec.pdf");
+
+        // size:<500kb + dir:sw
+        let q_small = parse_query(
+            "dir:sw size:<500kb",
+            false,
+            SearchScope::Filename,
+            FileKind::All,
+            DateFilter::Any,
+            SizeFilter::Any,
+            "",
+        )
+        .unwrap();
+        let hits_small = idx.search(std::slice::from_ref(&root), &q_small, &cancel, 20);
+        assert_eq!(hits_small.len(), 1);
+        assert_eq!(hits_small[0].filename, "ThermalCtrl.rs");
+
+        // Case-sensitive (Aa)
+        let q_cs = parse_query_with_options(
+            "Power",
+            false,
+            true,
+            SearchScope::Filename,
+            FileKind::All,
+            DateFilter::Any,
+            SizeFilter::Any,
+            "",
+        )
+        .unwrap();
+        let hits_cs = idx.search(std::slice::from_ref(&root), &q_cs, &cancel, 20);
+        assert_eq!(hits_cs.len(), 1);
+        assert_eq!(hits_cs[0].filename, "PowerSpec.pdf");
     }
 
     #[test]

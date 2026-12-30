@@ -14,7 +14,7 @@ use crate::core::extract::extract_document_cancellable;
 use crate::core::file_index::{FileIndex, FileIndexRecord, derive_root_display};
 use crate::core::search::{SearchQuery, build_snippet, matches_text_query, merge_hybrid_hits};
 use crate::core::types::{
-    FileKind, HitSource, IndexStats, SearchHit, SearchScope, SizeFilter, SyncSummary,
+    FileKind, HitSource, IndexProgress, IndexStats, SearchHit, SearchScope, SyncSummary,
     is_cloud_only_metadata, normalize_path_key, relative_display,
 };
 use crate::core::watcher::{
@@ -368,7 +368,7 @@ impl IndexDb {
         cancel: &Arc<AtomicBool>,
         file_index: Option<&Arc<RwLock<Arc<FileIndex>>>>,
         bigram_index: Option<&Arc<RwLock<Option<Arc<BigramIndex>>>>>,
-        on_batch_progress: Option<&dyn Fn(IndexStats)>,
+        on_batch_progress: Option<&dyn Fn(IndexProgress, bool)>,
     ) -> Result<SyncSummary, String> {
         if !root.is_dir() {
             return Err(format!("folder not found: {}", root.display()));
@@ -481,11 +481,32 @@ impl IndexDb {
         // Chunked parallel extraction + chunked commits (200 files per batch):
         // keeps memory bounded, allows concurrent WAL reads mid-sync, preserves progress on cancel,
         // and immediately publishes every committed batch into FileIndex + BigramIndex!
+        let mut processed_so_far = skipped;
+        if let Some(cb) = on_batch_progress {
+            let first_name = to_update
+                .first()
+                .map(|f| f.filename.clone())
+                .unwrap_or_default();
+            cb(
+                IndexProgress {
+                    processed: processed_so_far,
+                    total: scanned,
+                    current_file: first_name,
+                    stats: self.stats(),
+                },
+                false,
+            );
+        }
+
         let extracted_total = AtomicUsize::new(0);
         for chunk in to_update.chunks(SYNC_BATCH_SIZE) {
             if cancel.load(Ordering::Relaxed) {
                 break;
             }
+            let last_name = chunk
+                .last()
+                .map(|f| f.filename.clone())
+                .unwrap_or_default();
             let extracted_batch: Vec<(&DiscoveredFile, String, bool)> = chunk
                 .par_iter()
                 .filter_map(|f| {
@@ -523,10 +544,19 @@ impl IndexDb {
                 bigram_index,
             )?;
 
+            processed_so_far = (processed_so_far + committed).min(scanned);
             if committed > 0
                 && let Some(cb) = on_batch_progress
             {
-                cb(self.stats());
+                cb(
+                    IndexProgress {
+                        processed: processed_so_far,
+                        total: scanned,
+                        current_file: last_name,
+                        stats: self.stats(),
+                    },
+                    true,
+                );
             }
         }
 
@@ -914,7 +944,12 @@ impl IndexDb {
                 .include_terms
                 .iter()
                 .any(|t| t.chars().count() < 3);
-            if has_short_term || cand.total_candidates <= BIGRAM_DIRECT_PK_THRESHOLD {
+            if has_short_term
+                || query.case_sensitive
+                || query.is_or_query()
+                || !query.path_filters.is_empty()
+                || cand.total_candidates <= BIGRAM_DIRECT_PK_THRESHOLD
+            {
                 return self.search_content_by_doc_ids(&cand.doc_ids, query, cancel, max_results);
             }
             // High-cardinality pure >=3-char query: FTS5 v2 `bm25()` + `snippet()` avoids reading
@@ -936,6 +971,12 @@ impl IndexDb {
         let now_secs = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map_or(0, |d| d.as_secs() as i64);
+
+        // OR queries or case-sensitive queries falling back to SQLite use exact Rust verification
+        // on metadata-filtered rows so semantics match Stage-1/Stage-2 100%.
+        if query.regex.is_none() && (query.is_or_query() || query.case_sensitive) {
+            return self.search_content_regex(&root_keys, query, now_secs, cancel, max_results);
+        }
 
         let (trigram_terms, short_terms): (Vec<&String>, Vec<&String>) = if query.regex.is_some() {
             (Vec::new(), Vec::new())
@@ -1027,13 +1068,16 @@ impl IndexDb {
                     return Ok(Vec::new());
                 }
                 let doc_id = row.get::<_, i64>(0).unwrap_or(0).max(0) as u32;
+                let rel_path: String = row.get(2).unwrap_or_default();
+                if !query.matches_path(&rel_path) {
+                    continue;
+                }
                 let content: String = row.get(8).unwrap_or_default();
                 if !matches_text_query(&content, query) {
                     continue;
                 }
                 let snippet = build_snippet(&content, query);
                 let display_path: String = row.get(1).unwrap_or_default();
-                let rel_path: String = row.get(2).unwrap_or_default();
                 let filename: String = row.get(3).unwrap_or_default();
                 let kind_str: String = row.get(4).unwrap_or_default();
                 let size = row.get::<_, i64>(5).unwrap_or(0).max(0) as u64;
@@ -1658,27 +1702,29 @@ fn append_metadata_where(
         sql.push(')');
     }
 
-    const MB: i64 = 1024 * 1024;
-    match query.size_filter {
-        SizeFilter::Any => {}
-        SizeFilter::Under1Mb => {
-            sql.push_str(" AND f.size < ?");
-            params_vec.push(Value::Integer(MB));
-        }
-        SizeFilter::Mb1To10 => {
-            sql.push_str(" AND f.size BETWEEN ? AND ?");
-            params_vec.push(Value::Integer(MB));
-            params_vec.push(Value::Integer(10 * MB));
-        }
-        SizeFilter::Over10Mb => {
-            sql.push_str(" AND f.size > ?");
-            params_vec.push(Value::Integer(10 * MB));
-        }
+    let (size_min, size_max) = query.resolved_size_bounds();
+    if let Some(min_s) = size_min {
+        sql.push_str(" AND f.size >= ?");
+        params_vec.push(Value::Integer(min_s.min(i64::MAX as u64) as i64));
+    }
+    if let Some(max_s) = size_max {
+        sql.push_str(" AND f.size <= ?");
+        params_vec.push(Value::Integer(max_s.min(i64::MAX as u64) as i64));
     }
 
-    if let Some(cut) = query.date_filter.cutoff_unix_secs(now_secs) {
+    let (mtime_min, mtime_max) = query.resolved_mtime_bounds(now_secs);
+    if let Some(min_t) = mtime_min {
         sql.push_str(" AND f.mtime_secs >= ?");
-        params_vec.push(Value::Integer(cut));
+        params_vec.push(Value::Integer(min_t));
+    }
+    if let Some(max_t) = mtime_max {
+        sql.push_str(" AND f.mtime_secs <= ?");
+        params_vec.push(Value::Integer(max_t));
+    }
+
+    for pf in &query.path_filters {
+        sql.push_str(" AND lower(replace(f.rel_path, '\\', '/')) LIKE ? ESCAPE '\\'");
+        params_vec.push(Value::Text(format!("%{}%", escape_like(pf))));
     }
 }
 
@@ -1754,6 +1800,7 @@ pub enum DbEvent {
         /// so the UI should refresh active search results seamlessly.
         trigger_refresh: bool,
     },
+    IndexProgress(IndexProgress),
 }
 
 enum WriterCmd {
@@ -1952,11 +1999,15 @@ impl DbService {
                                         let mut total_scanned = 0usize;
                                         let mut total_extracted = 0usize;
                                         let ev_progress = ev_tx.clone();
-                                        let progress_cb = |stats: IndexStats| {
-                                            let _ = ev_progress.try_send(DbEvent::IndexUpdated {
-                                                stats,
-                                                trigger_refresh: true,
-                                            });
+                                        let progress_cb = |progress: IndexProgress, committed: bool| {
+                                            let stats = progress.stats.clone();
+                                            let _ = ev_progress.try_send(DbEvent::IndexProgress(progress));
+                                            if committed {
+                                                let _ = ev_progress.try_send(DbEvent::IndexUpdated {
+                                                    stats,
+                                                    trigger_refresh: true,
+                                                });
+                                            }
                                         };
                                         for root in &roots {
                                             if cancel.load(Ordering::Relaxed)
@@ -3113,5 +3164,104 @@ mod tests {
                 "'図面 ノイズ対策' took {ms_mixed:.3} ms, expected < 5.0 ms"
             );
         }
+    }
+
+    #[test]
+    fn content_search_supports_or_path_size_modified_and_case_sensitive() {
+        use crate::core::search::parse_query_with_options;
+
+        let work = tempfile::tempdir().unwrap();
+        let db_dir = tempfile::tempdir().unwrap();
+        let db_path = db_dir.path().join("ext_syntax.db");
+
+        std::fs::create_dir_all(work.path().join("hardware")).unwrap();
+        std::fs::create_dir_all(work.path().join("firmware")).unwrap();
+        std::fs::write(
+            work.path().join("hardware/power.md"),
+            "DC-DC PowerRail specification and 電源設計 checklist",
+        )
+        .unwrap();
+        std::fs::write(
+            work.path().join("firmware/driver.rs"),
+            "fn init_powerrail() { /* lower case powerrail and 熱制御 */ }",
+        )
+        .unwrap();
+
+        let cancel = Arc::new(AtomicBool::new(false));
+        let mut db = IndexDb::open(&db_path).unwrap();
+        db.sync_folder(work.path(), true, &cancel).unwrap();
+        let ro_db = IndexDb::open_readonly(&db_path).unwrap();
+        let bigram = ro_db.load_bigram_index(&cancel).unwrap();
+
+        // OR + path: in content search (with BigramIndex AND direct SQLite fallback)
+        let q_or = parse_query(
+            "電源 | 熱制御",
+            false,
+            SearchScope::Content,
+            FileKind::All,
+            DateFilter::Any,
+            SizeFilter::Any,
+            "",
+        )
+        .unwrap();
+        let hits_bi = ro_db
+            .search_content_with_bigram(&[work.path().to_path_buf()], &q_or, Some(&bigram), &cancel, 20)
+            .unwrap();
+        assert_eq!(hits_bi.len(), 2);
+        let hits_sql = ro_db
+            .search_content(&[work.path().to_path_buf()], &q_or, &cancel, 20)
+            .unwrap();
+        assert_eq!(hits_sql.len(), 2);
+
+        // path:hardware narrows to 1 file
+        let q_path = parse_query(
+            "電源 | 熱制御 path:hardware",
+            false,
+            SearchScope::Content,
+            FileKind::All,
+            DateFilter::Any,
+            SizeFilter::Any,
+            "",
+        )
+        .unwrap();
+        let hits_path = ro_db
+            .search_content_with_bigram(&[work.path().to_path_buf()], &q_path, Some(&bigram), &cancel, 20)
+            .unwrap();
+        assert_eq!(hits_path.len(), 1);
+        assert_eq!(hits_path[0].filename, "power.md");
+
+        // Case-sensitive (Aa) distinguishes PowerRail vs powerrail
+        let q_cs = parse_query_with_options(
+            "PowerRail",
+            false,
+            true,
+            SearchScope::Content,
+            FileKind::All,
+            DateFilter::Any,
+            SizeFilter::Any,
+            "",
+        )
+        .unwrap();
+        let hits_cs = ro_db
+            .search_content_with_bigram(&[work.path().to_path_buf()], &q_cs, Some(&bigram), &cancel, 20)
+            .unwrap();
+        assert_eq!(hits_cs.len(), 1);
+        assert_eq!(hits_cs[0].filename, "power.md");
+
+        // size:<1kb + modified:today
+        let q_size_mod = parse_query(
+            "PowerRail size:<1kb modified:today",
+            false,
+            SearchScope::Content,
+            FileKind::All,
+            DateFilter::Any,
+            SizeFilter::Any,
+            "",
+        )
+        .unwrap();
+        let hits_sm = ro_db
+            .search_content_with_bigram(&[work.path().to_path_buf()], &q_size_mod, Some(&bigram), &cancel, 20)
+            .unwrap();
+        assert_eq!(hits_sm.len(), 2);
     }
 }
