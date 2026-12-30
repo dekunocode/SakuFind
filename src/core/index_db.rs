@@ -1960,7 +1960,10 @@ impl DbService {
                                 }
                             }
                             Err(e) => {
-                                eprintln!("[SakuFind] warning: failed to load FileIndex: {e}");
+                                eprintln!(
+                                    "[{}] warning: failed to load FileIndex: {e}",
+                                    crate::app_meta::APP_DISPLAY_EN
+                                );
                                 fi_ready.signal(Ok(()));
                             }
                         }
@@ -1974,7 +1977,10 @@ impl DbService {
                                     *guard = Some(Arc::new(bi));
                                 }
                                 Err(e) => {
-                                    eprintln!("[SakuFind] warning: failed to load BigramIndex: {e}");
+                                    eprintln!(
+                                        "[{}] warning: failed to load BigramIndex: {e}",
+                                        crate::app_meta::APP_DISPLAY_EN
+                                    );
                                     let mut guard =
                                         bi_shared.write().unwrap_or_else(|e| e.into_inner());
                                     *guard = Some(Arc::new(BigramIndex::new()));

@@ -126,7 +126,8 @@ impl FolderWatcher {
                                                     Err(err) => {
                                                         // Network drives / permission errors must NOT crash the app
                                                         eprintln!(
-                                                            "[SakuFind watcher] warning: cannot watch '{}': {err}",
+                                                            "[{} watcher] warning: cannot watch '{}': {err}",
+                                                            crate::app_meta::APP_DISPLAY_EN,
                                                             root.display()
                                                         );
                                                     }
@@ -143,7 +144,8 @@ impl FolderWatcher {
                                         }
                                         Err(err) => {
                                             eprintln!(
-                                                "[SakuFind watcher] warning: failed to initialize OS watcher: {err}"
+                                                "[{} watcher] warning: failed to initialize OS watcher: {err}",
+                                                crate::app_meta::APP_DISPLAY_EN
                                             );
                                         }
                                     }
@@ -226,7 +228,8 @@ impl FolderWatcher {
                                                     }
                                                     Err(err) => {
                                                         eprintln!(
-                                                            "[SakuFind watcher] warning: cannot watch '{}': {err}",
+                                                            "[{} watcher] warning: cannot watch '{}': {err}",
+                                                            crate::app_meta::APP_DISPLAY_EN,
                                                             root.display()
                                                         );
                                                     }
@@ -242,7 +245,8 @@ impl FolderWatcher {
                                         }
                                         Err(err) => {
                                             eprintln!(
-                                                "[SakuFind watcher] warning: failed to initialize OS watcher: {err}"
+                                                "[{} watcher] warning: failed to initialize OS watcher: {err}",
+                                                crate::app_meta::APP_DISPLAY_EN
                                             );
                                         }
                                     }
@@ -318,7 +322,10 @@ fn handle_notify_result(
     let event = match res {
         Ok(ev) => ev,
         Err(err) => {
-            eprintln!("[SakuFind watcher] warning: event stream error: {err}");
+            eprintln!(
+                "[{} watcher] warning: event stream error: {err}",
+                crate::app_meta::APP_DISPLAY_EN
+            );
             return;
         }
     };
