@@ -1,16 +1,10 @@
 use std::collections::HashMap;
 use std::ops::Range;
-use std::path::PathBuf;
-use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::{SystemTime, UNIX_EPOCH};
 
-use ignore::WalkBuilder;
 use regex::{Regex, RegexBuilder};
 
 use crate::core::types::{
     DateFilter, FileKind, HitSource, SearchHit, SearchScope, SizeFilter, normalize_path_key,
-    relative_display,
 };
 
 #[derive(Debug, Clone)]
@@ -220,184 +214,7 @@ pub fn matches_text_query(haystack: &str, query: &SearchQuery) -> bool {
     true
 }
 
-struct LocalHitBatch<'a> {
-    local: Vec<SearchHit>,
-    shared: &'a std::sync::Mutex<Vec<SearchHit>>,
-}
-
-impl Drop for LocalHitBatch<'_> {
-    fn drop(&mut self) {
-        if !self.local.is_empty()
-            && let Ok(mut guard) = self.shared.lock()
-        {
-            guard.append(&mut self.local);
-        }
-    }
-}
-
-/// Fast parallel on-demand directory scan for filename & relative path matches.
-/// Respects `cancel` so typing a new character aborts in-flight walks immediately.
-/// Accumulates matches thread-locally and merges once per worker thread to eliminate lock contention.
-pub fn scan_filenames_parallel(
-    roots: &[PathBuf],
-    query: &SearchQuery,
-    respect_gitignore: bool,
-    cancel: &Arc<AtomicBool>,
-    max_results: usize,
-) -> Vec<SearchHit> {
-    if roots.is_empty() {
-        return Vec::new();
-    }
-
-    let now_secs = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_or(0, |d| d.as_secs() as i64);
-    let hits_mutex: std::sync::Mutex<Vec<SearchHit>> = std::sync::Mutex::new(Vec::new());
-    let total_found = std::sync::atomic::AtomicUsize::new(0);
-    let collect_cap = (max_results * 3).max(300);
-
-    for root in roots {
-        if cancel.load(Ordering::Relaxed) || !root.is_dir() {
-            continue;
-        }
-        let mut builder = WalkBuilder::new(root);
-        builder
-            .hidden(false)
-            .git_ignore(respect_gitignore)
-            .git_global(respect_gitignore)
-            .git_exclude(respect_gitignore)
-            .ignore(respect_gitignore)
-            .parents(respect_gitignore)
-            .filter_entry(|entry| {
-                if entry.file_type().is_some_and(|ft| ft.is_dir())
-                    && let Some(name) = entry.file_name().to_str()
-                {
-                    return !matches!(name, ".git" | "node_modules" | "target" | ".svn" | ".hg");
-                }
-                true
-            });
-
-        let root_owned = root.clone();
-        builder.build_parallel().run(|| {
-            let cancel_inner = Arc::clone(cancel);
-            let root_ref = root_owned.clone();
-            let q = query.clone();
-            let mut batch = LocalHitBatch {
-                local: Vec::new(),
-                shared: &hits_mutex,
-            };
-            let counter = &total_found;
-
-            Box::new(move |entry| {
-                if cancel_inner.load(Ordering::Relaxed) {
-                    return ignore::WalkState::Quit;
-                }
-                if counter.load(Ordering::Relaxed) >= collect_cap {
-                    return ignore::WalkState::Quit;
-                }
-                let Ok(ent) = entry else {
-                    return ignore::WalkState::Continue;
-                };
-                if !ent.file_type().is_some_and(|ft| ft.is_file()) {
-                    return ignore::WalkState::Continue;
-                }
-                let meta_res = ent.metadata();
-                let path = ent.into_path();
-                let filename = path
-                    .file_name()
-                    .and_then(|s| s.to_str())
-                    .unwrap_or_default()
-                    .to_string();
-                let ext = path
-                    .extension()
-                    .and_then(|s| s.to_str())
-                    .unwrap_or_default()
-                    .to_ascii_lowercase();
-                let kind = FileKind::from_path(&path);
-
-                // Quick kind & extension check before metadata inspection
-                if q.kind != FileKind::All && kind != q.kind {
-                    return ignore::WalkState::Continue;
-                }
-                if !q.extensions.is_empty() && !q.extensions.iter().any(|e| e == &ext) {
-                    return ignore::WalkState::Continue;
-                }
-
-                let rel_path = relative_display(&root_ref, &path);
-
-                // When text criteria exist, match against filename / rel_path
-                let mut score = 40i32;
-                if q.has_text_criteria() {
-                    if !matches_text_query(&rel_path, &q) {
-                        return ignore::WalkState::Continue;
-                    }
-                    let fname_lc = filename.to_lowercase();
-                    if let Some(first) = q.include_terms.first() {
-                        if fname_lc == *first {
-                            score = 120;
-                        } else if fname_lc.starts_with(first.as_str()) {
-                            score = 100;
-                        } else if fname_lc.contains(first.as_str()) {
-                            score = 85;
-                        } else {
-                            score = 70;
-                        }
-                    } else {
-                        score = 80;
-                    }
-                } else {
-                    // Empty query: still respect -exclude terms on filename/path
-                    if !q.exclude_terms.is_empty() && !matches_text_query(&rel_path, &q) {
-                        return ignore::WalkState::Continue;
-                    }
-                }
-
-                let Ok(meta) = meta_res.or_else(|_| std::fs::metadata(&path)) else {
-                    return ignore::WalkState::Continue;
-                };
-                let size = meta.len();
-                let mtime_secs = meta
-                    .modified()
-                    .ok()
-                    .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
-                    .map_or(0, |d| d.as_secs() as i64);
-
-                if !q.size_filter.matches(size) || !q.date_filter.matches(mtime_secs, now_secs) {
-                    return ignore::WalkState::Continue;
-                }
-
-                batch.local.push(SearchHit::new(
-                    path,
-                    rel_path,
-                    filename,
-                    kind,
-                    size,
-                    mtime_secs,
-                    HitSource::Filename,
-                    None,
-                    false,
-                    score,
-                ));
-                if counter.fetch_add(1, Ordering::Relaxed) + 1 >= collect_cap {
-                    return ignore::WalkState::Quit;
-                }
-                ignore::WalkState::Continue
-            })
-        });
-    }
-
-    let mut hits = hits_mutex.into_inner().unwrap_or_default();
-    hits.sort_by(|a, b| {
-        b.score
-            .cmp(&a.score)
-            .then_with(|| b.mtime_secs.cmp(&a.mtime_secs))
-            .then_with(|| a.filename.cmp(&b.filename))
-    });
-    hits.truncate(max_results);
-    hits
-}
-
-/// Merges filename scan results and FTS5 content search results into a single ranked list.
+/// Merges filename index results and content search results into a single ranked list.
 pub fn merge_hybrid_hits(
     filename_hits: Vec<SearchHit>,
     content_hits: Vec<SearchHit>,
@@ -530,6 +347,7 @@ fn find_enclosing_section_marker(content: &str, byte_pos: usize) -> Option<&str>
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::path::PathBuf;
 
     #[test]
     fn parses_and_exclude_ext_and_quotes() {
@@ -546,49 +364,6 @@ mod tests {
         assert_eq!(q.include_terms, vec!["電源 設計", "マイコン"]);
         assert_eq!(q.exclude_terms, vec!["old"]);
         assert_eq!(q.extensions, vec!["pdf", "docx"]);
-    }
-
-    #[test]
-    fn parallel_filename_scan_respects_gitignore_and_filters() {
-        let dir = tempfile::tempdir().unwrap();
-        std::fs::write(dir.path().join(".gitignore"), "ignored_dir/\n*.tmp\n").unwrap();
-        std::fs::create_dir_all(dir.path().join("ignored_dir")).unwrap();
-        std::fs::write(dir.path().join("ignored_dir/secret_spec.md"), "hi").unwrap();
-        std::fs::write(dir.path().join("main_spec.md"), "hello").unwrap();
-        std::fs::write(dir.path().join("draft_spec.tmp"), "tmp").unwrap();
-        // Initialize git repo marker so `ignore` activates .gitignore
-        std::fs::create_dir_all(dir.path().join(".git")).unwrap();
-
-        let q = parse_query(
-            "spec",
-            false,
-            SearchScope::Filename,
-            FileKind::All,
-            DateFilter::Any,
-            SizeFilter::Any,
-            "",
-        )
-        .unwrap();
-        let cancel = Arc::new(AtomicBool::new(false));
-
-        let with_gi = scan_filenames_parallel(
-            &[dir.path().to_path_buf()],
-            &q,
-            true,
-            &cancel,
-            100,
-        );
-        assert_eq!(with_gi.len(), 1);
-        assert_eq!(with_gi[0].filename, "main_spec.md");
-
-        let without_gi = scan_filenames_parallel(
-            &[dir.path().to_path_buf()],
-            &q,
-            false,
-            &cancel,
-            100,
-        );
-        assert_eq!(without_gi.len(), 3);
     }
 
     #[test]

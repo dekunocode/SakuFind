@@ -11,8 +11,8 @@ use gpui::{
 };
 
 use crate::app_meta::{APP_VERSION, COMPANY_NAME, IS_OFFLINE_BUILD, display_name};
-use crate::core::index_db::{DbService, SearchBatch};
-use crate::core::pdf_render::render_pdf_page_bgra;
+use crate::core::index_db::{DbEvent, DbService, SearchBatch};
+use crate::core::pdf_render::{clear_pdf_bytes_cache, render_pdf_page_bgra};
 use crate::core::search::{SearchQuery, parse_query};
 use crate::core::types::{
     DateFilter, FileKind, HitSource, IndexStats, SearchHit, SearchScope, SizeFilter, format_size,
@@ -365,6 +365,38 @@ impl MainView {
         })
         .detach();
 
+        // Subscribe to asynchronous watcher & progressive batch sync events
+        let events_rx = view.db_service.events_receiver();
+        cx.spawn(async move |this, cx| {
+            while let Ok(event) = events_rx.recv().await {
+                let keep_going = this
+                    .update(cx, |view, cx| match event {
+                        DbEvent::IndexUpdated {
+                            stats,
+                            trigger_refresh,
+                        } => {
+                            view.index_stats = stats;
+                            if trigger_refresh {
+                                view.preview.clear_pdf_cache();
+                                clear_pdf_bytes_cache();
+                                view.preview_loaded_key = None;
+                                view.trigger_search_debounced(cx);
+                            } else {
+                                cx.notify();
+                            }
+                        }
+                    })
+                    .is_ok();
+                if !keep_going {
+                    break;
+                }
+            }
+        })
+        .detach();
+
+        // Start realtime OS folder watcher & initial background sync
+        view.sync_watcher();
+
         if !view.settings.enabled_roots().is_empty() {
             view.trigger_index_sync(false, cx);
             view.trigger_search(cx);
@@ -400,6 +432,13 @@ impl MainView {
 
     fn persist_settings(&self) {
         let _ = save_settings(&self.settings);
+    }
+
+    fn sync_watcher(&self) {
+        self.db_service.configure_watcher(
+            self.settings.enabled_roots(),
+            self.settings.respect_gitignore,
+        );
     }
 
     fn show_toast(&mut self, message: impl Into<String>, is_error: bool, cx: &mut Context<Self>) {
@@ -483,6 +522,7 @@ impl MainView {
             }
         }
         self.persist_settings();
+        self.sync_watcher();
         if added > 0 {
             let msg = self.loc().t("toast.folder_added");
             self.show_toast(msg, false, cx);
@@ -494,7 +534,12 @@ impl MainView {
     fn toggle_folder(&mut self, idx: usize, cx: &mut Context<Self>) {
         if let Some(entry) = self.settings.folders.get_mut(idx) {
             entry.enabled = !entry.enabled;
+            let now_enabled = entry.enabled;
             self.persist_settings();
+            self.sync_watcher();
+            if now_enabled {
+                self.trigger_index_sync(false, cx);
+            }
             self.trigger_search(cx);
         }
     }
@@ -505,6 +550,7 @@ impl MainView {
         }
         let removed = self.settings.folders.remove(idx);
         self.persist_settings();
+        self.sync_watcher();
         let rx = self.db_service.remove_root(removed.path);
         cx.spawn(async move |this, cx| {
             if let Ok(stats) = rx.recv().await {
@@ -538,6 +584,7 @@ impl MainView {
                     });
                 }
                 self.persist_settings();
+                self.sync_watcher();
                 let msg = self.loc().t("onboarding.sample_loaded");
                 self.show_toast(msg, false, cx);
                 self.trigger_index_sync(false, cx);
@@ -562,6 +609,7 @@ impl MainView {
         self.index_cancel = Arc::clone(&cancel);
         self.is_indexing = true;
         self.preview.clear_pdf_cache();
+        clear_pdf_bytes_cache();
         if notify_start {
             let msg = self.loc().t("toast.rescan_started");
             self.show_toast(msg, false, cx);
@@ -610,6 +658,7 @@ impl MainView {
     fn clear_cache(&mut self, cx: &mut Context<Self>) {
         self.index_cancel.store(true, Ordering::Relaxed);
         self.preview.clear_pdf_cache();
+        clear_pdf_bytes_cache();
         self.preview_loaded_key = None;
         let rx = self.db_service.clear_all();
 
@@ -718,14 +767,9 @@ impl MainView {
         self.is_searching = true;
         cx.notify();
 
-        let respect_gitignore = self.settings.respect_gitignore;
-        let rx = self.db_service.start_hybrid_search(
-            roots,
-            parsed,
-            respect_gitignore,
-            cancel,
-            MAX_RESULTS,
-        );
+        let rx = self
+            .db_service
+            .start_hybrid_search(roots, parsed, cancel, MAX_RESULTS);
 
         cx.spawn(async move |this, cx| {
             while let Ok(batch) = rx.recv().await {
@@ -1438,6 +1482,7 @@ impl MainView {
             PaletteAction::ToggleGitignore => {
                 self.settings.respect_gitignore = !self.settings.respect_gitignore;
                 self.persist_settings();
+                self.sync_watcher();
                 self.trigger_index_sync(false, cx);
                 self.trigger_search(cx);
             }
@@ -1789,6 +1834,7 @@ impl MainView {
                                     this.settings.respect_gitignore =
                                         !this.settings.respect_gitignore;
                                     this.persist_settings();
+                                    this.sync_watcher();
                                     this.trigger_index_sync(false, cx);
                                     this.trigger_search(cx);
                                 }),

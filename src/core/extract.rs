@@ -2,7 +2,9 @@ use std::collections::HashMap;
 use std::fs::File;
 use std::io::Read;
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
 
+use crate::core::pdf_render::extract_pdf_text_pdfium;
 use crate::core::types::{ExtractedDoc, FileKind, is_cloud_only_path};
 
 /// Upper bound on raw bytes read from a single plain-text / source file to avoid OOM on huge logs.
@@ -14,7 +16,16 @@ pub const MAX_STORED_CHARS: usize = 500_000;
 /// Cloud-only placeholder files (e.g. OneDrive Files On-Demand) are safely skipped without
 /// triggering hydration.
 pub fn extract_document(path: &Path) -> Result<ExtractedDoc, String> {
-    if is_cloud_only_path(path) {
+    let cancel = AtomicBool::new(false);
+    extract_document_cancellable(path, &cancel)
+}
+
+/// Cancellable variant of `extract_document` (propagates cancel to PDFium fallback extraction).
+pub fn extract_document_cancellable(
+    path: &Path,
+    cancel: &AtomicBool,
+) -> Result<ExtractedDoc, String> {
+    if cancel.load(Ordering::Relaxed) || is_cloud_only_path(path) {
         return Ok(ExtractedDoc {
             text: String::new(),
             is_scanned_pdf: false,
@@ -28,7 +39,7 @@ pub fn extract_document(path: &Path) -> Result<ExtractedDoc, String> {
     let kind = FileKind::from_path(path);
 
     let mut doc = match ext.as_str() {
-        "pdf" => extract_pdf(path)?,
+        "pdf" => extract_pdf_cancellable(path, cancel)?,
         "docx" => extract_docx(path)?,
         "xlsx" => extract_xlsx(path)?,
         "pptx" => extract_pptx(path)?,
@@ -125,25 +136,95 @@ fn normalize_newlines(s: &str) -> String {
     }
 }
 
-/// Pure-Rust PDF text-layer extractor using `lopdf` with per-page `[P.N]` markers
-/// and fallback decoding for UTF-16BE / literal strings in content streams.
+/// PDF text-layer extractor using single-pass `lopdf` decoding with safe fallback to
+/// embedded `pdfium.dll` when `lopdf` fails, returns empty, or yields garbled CID/mojibake text.
+#[allow(dead_code)]
 pub fn extract_pdf(path: &Path) -> Result<ExtractedDoc, String> {
-    let doc = lopdf::Document::load(path).map_err(|e| format!("pdf load {}: {e}", path.display()))?;
+    let cancel = AtomicBool::new(false);
+    extract_pdf_cancellable(path, &cancel)
+}
+
+pub fn extract_pdf_cancellable(path: &Path, cancel: &AtomicBool) -> Result<ExtractedDoc, String> {
+    if cancel.load(Ordering::Relaxed) {
+        return Ok(ExtractedDoc {
+            text: String::new(),
+            is_scanned_pdf: false,
+        });
+    }
+
+    let lopdf_result = extract_pdf_via_lopdf(path, cancel);
+    let (lopdf_text, needs_pdfium_fallback) = match lopdf_result {
+        Ok((text, saw_text_ops)) => {
+            let empty = text.trim().is_empty();
+            let garbled = !empty && looks_like_pdf_mojibake(&text);
+            // Fall back to PDFium if lopdf got nothing (could be CID font or Form XObject text)
+            // or produced garbled/mojibake glyphs.
+            let should_fallback = empty || garbled || (saw_text_ops && text.trim().len() < 4);
+            (text, should_fallback)
+        }
+        Err(_) => (String::new(), true),
+    };
+
+    let mut final_text = lopdf_text;
+    if needs_pdfium_fallback
+        && !cancel.load(Ordering::Relaxed)
+        && let Ok(pdfium_text) = extract_pdf_text_pdfium(path, cancel)
+        && !pdfium_text.trim().is_empty()
+        && (final_text.trim().is_empty()
+            || (looks_like_pdf_mojibake(&final_text) && !looks_like_pdf_mojibake(&pdfium_text))
+            || pdfium_quality_score(&pdfium_text) > pdfium_quality_score(&final_text))
+    {
+        final_text = pdfium_text;
+    }
+
+    let is_scanned_pdf = final_text.trim().is_empty();
+    Ok(ExtractedDoc {
+        text: final_text,
+        is_scanned_pdf,
+    })
+}
+
+/// Single-pass `lopdf` extractor: decodes each page content stream at most once (eliminating
+/// duplicate `Content::decode` between UTF-16BE detection and fallback operator extraction).
+fn extract_pdf_via_lopdf(path: &Path, cancel: &AtomicBool) -> Result<(String, bool), String> {
+    let doc =
+        lopdf::Document::load(path).map_err(|e| format!("pdf load {}: {e}", path.display()))?;
     let pages = doc.get_pages();
     let mut out = String::new();
+    let mut saw_any_text_ops = false;
 
     for (&page_num, &page_id) in &pages {
-        let mut page_text = if page_has_utf16be_strings(&doc, page_id) {
-            extract_pdf_page_fallback(&doc, page_id)
+        if cancel.load(Ordering::Relaxed) {
+            break;
+        }
+        let decoded = decode_pdf_page_content(&doc, page_id);
+        let (has_utf16be, page_has_text_ops) = decoded
+            .as_ref()
+            .map(inspect_decoded_content)
+            .unwrap_or((false, false));
+        saw_any_text_ops |= page_has_text_ops;
+
+        let mut page_text = if has_utf16be {
+            decoded
+                .as_ref()
+                .map(extract_text_from_decoded_content)
+                .unwrap_or_default()
         } else {
             doc.extract_text(&[page_num]).unwrap_or_default()
         };
-        if page_text.trim().is_empty() || page_text.contains('\u{FFFD}') {
-            let fallback = extract_pdf_page_fallback(&doc, page_id);
-            if !fallback.trim().is_empty() {
+
+        if (page_text.trim().is_empty() || page_text.contains('\u{FFFD}'))
+            && let Some(ref content) = decoded
+        {
+            let fallback = extract_text_from_decoded_content(content);
+            if !fallback.trim().is_empty()
+                && (page_text.trim().is_empty()
+                    || pdfium_quality_score(&fallback) > pdfium_quality_score(&page_text))
+            {
                 page_text = fallback;
             }
         }
+
         let cleaned = clean_pdf_page_text(&page_text);
         if !cleaned.is_empty() {
             if !out.is_empty() {
@@ -153,43 +234,43 @@ pub fn extract_pdf(path: &Path) -> Result<ExtractedDoc, String> {
         }
     }
 
-    let is_scanned_pdf = out.trim().is_empty();
-    Ok(ExtractedDoc {
-        text: out,
-        is_scanned_pdf,
-    })
+    Ok((out, saw_any_text_ops))
 }
 
-fn page_has_utf16be_strings(doc: &lopdf::Document, page_id: lopdf::ObjectId) -> bool {
+fn decode_pdf_page_content(
+    doc: &lopdf::Document,
+    page_id: lopdf::ObjectId,
+) -> Option<lopdf::content::Content> {
     let raw = doc.get_page_content(page_id);
     if raw.is_empty() {
-        return false;
+        return None;
     }
-    let Ok(content) = lopdf::content::Content::decode(&raw) else {
-        return false;
-    };
-    content.operations.iter().any(|op| {
-        op.operands.iter().any(|obj| match obj {
-            lopdf::Object::String(b, _) => b.starts_with(&[0xFE, 0xFF]),
-            lopdf::Object::Array(arr) => arr.iter().any(|item| {
-                matches!(item, lopdf::Object::String(b, _) if b.starts_with(&[0xFE, 0xFF]))
-            }),
-            _ => false,
-        })
-    })
+    lopdf::content::Content::decode(&raw).ok()
 }
 
-/// Fallback PDF text extraction directly from `Tj` / `TJ` content operators.
-/// Handles UTF-16BE (`<FEFF...>`) and UTF-8 / WinAnsi text strings when font ToUnicode maps are absent.
-fn extract_pdf_page_fallback(doc: &lopdf::Document, page_id: lopdf::ObjectId) -> String {
-    let raw_content = doc.get_page_content(page_id);
-    if raw_content.is_empty() {
-        return String::new();
+/// Inspects an already-decoded page content stream once for UTF-16BE strings and text operators.
+fn inspect_decoded_content(content: &lopdf::content::Content) -> (bool, bool) {
+    let mut has_utf16be = false;
+    let mut has_text_ops = false;
+    for op in &content.operations {
+        if matches!(op.operator.as_str(), "Tj" | "TJ" | "'" | "\"") {
+            has_text_ops = true;
+            if !has_utf16be {
+                has_utf16be = op.operands.iter().any(|obj| match obj {
+                    lopdf::Object::String(b, _) => b.starts_with(&[0xFE, 0xFF]),
+                    lopdf::Object::Array(arr) => arr.iter().any(|item| {
+                        matches!(item, lopdf::Object::String(b, _) if b.starts_with(&[0xFE, 0xFF]))
+                    }),
+                    _ => false,
+                });
+            }
+        }
     }
-    let Ok(content) = lopdf::content::Content::decode(&raw_content) else {
-        return String::new();
-    };
+    (has_utf16be, has_text_ops)
+}
 
+/// Fallback PDF text extraction directly from an already-decoded `Content` stream.
+fn extract_text_from_decoded_content(content: &lopdf::content::Content) -> String {
     let mut out = String::new();
     for op in &content.operations {
         match op.operator.as_str() {
@@ -212,6 +293,54 @@ fn extract_pdf_page_fallback(doc: &lopdf::Document, page_id: lopdf::ObjectId) ->
         }
     }
     out
+}
+
+/// Heuristic detector for mojibake / broken CID glyph decoding produced by `lopdf`.
+pub(crate) fn looks_like_pdf_mojibake(text: &str) -> bool {
+    let mut total = 0usize;
+    let mut bad = 0usize;
+    for ch in text.chars() {
+        if ch.is_whitespace() {
+            continue;
+        }
+        total += 1;
+        if ch == '\u{FFFD}'
+            || ('\u{E000}'..='\u{F8FF}').contains(&ch)
+            || (ch.is_control() && ch != '\t')
+        {
+            bad += 1;
+        }
+    }
+    if total == 0 {
+        return false;
+    }
+    // Any U+FFFD replacement char or >= 15% PUA/control glyphs indicates decoding corruption
+    text.contains('\u{FFFD}') || (bad * 100 / total) >= 15
+}
+
+fn pdfium_quality_score(text: &str) -> i64 {
+    let mut score = 0i64;
+    for ch in text.chars() {
+        if ch.is_whitespace() {
+            continue;
+        }
+        if ch == '\u{FFFD}' || ('\u{E000}'..='\u{F8FF}').contains(&ch) || ch.is_control() {
+            score -= 6;
+        } else if ch.is_alphanumeric() || is_cjk_or_kana(ch) {
+            score += 2;
+        } else {
+            score += 1;
+        }
+    }
+    score
+}
+
+#[inline]
+fn is_cjk_or_kana(ch: char) -> bool {
+    matches!(
+        ch,
+        '\u{3040}'..='\u{30FF}' | '\u{4E00}'..='\u{9FFF}' | '\u{3400}'..='\u{4DBF}'
+    )
 }
 
 fn append_pdf_string_operand(obj: &lopdf::Object, out: &mut String) {
@@ -628,5 +757,73 @@ mod tests {
         let pptx = extract_pptx(&pptx_path).unwrap();
         assert!(pptx.text.contains("[Slide 1]"));
         assert!(pptx.text.contains("アーキテクチャ概要"));
+    }
+
+    #[test]
+    fn pdf_extract_falls_back_to_pdfium_for_xobject_text_and_detects_mojibake() {
+        use lopdf::dictionary;
+
+        assert!(looks_like_pdf_mojibake("broken \u{FFFD} glyph"));
+        assert!(looks_like_pdf_mojibake("\u{E001}\u{E002}\u{E003}ab"));
+        assert!(!looks_like_pdf_mojibake("[P.1]\n電源回路の設計ガイド 24V"));
+
+        // Build a valid PDF whose text resides inside a Form XObject (`/Fm1 Do`):
+        // `lopdf` page-level Tj fallback sees zero text ops on the page stream itself,
+        // triggering PDFium fallback which extracts the Form XObject text cleanly.
+        let dir = tempfile::tempdir().unwrap();
+        let pdf_path = dir.path().join("xobject_fallback.pdf");
+        let mut doc = lopdf::Document::with_version("1.5");
+        let pages_id = doc.new_object_id();
+        let font_id = doc.add_object(dictionary! {
+            "Type" => "Font",
+            "Subtype" => "Type1",
+            "BaseFont" => "Helvetica",
+        });
+        let xobj_stream = doc.add_object(lopdf::Stream::new(
+            dictionary! {
+                "Type" => "XObject",
+                "Subtype" => "Form",
+                "BBox" => vec![0.into(), 0.into(), 595.into(), 842.into()],
+                "Resources" => dictionary! {
+                    "Font" => dictionary! { "F1" => font_id },
+                },
+            },
+            b"BT /F1 12 Tf 72 720 Td (PDFIUM_XOBJECT_FALLBACK_OK) Tj ET".to_vec(),
+        ));
+        let page_stream = doc.add_object(lopdf::Stream::new(
+            lopdf::Dictionary::new(),
+            b"q /Fm1 Do Q".to_vec(),
+        ));
+        let page_id = doc.add_object(dictionary! {
+            "Type" => "Page",
+            "Parent" => pages_id,
+            "Contents" => page_stream,
+            "Resources" => dictionary! {
+                "XObject" => dictionary! { "Fm1" => xobj_stream },
+            },
+            "MediaBox" => vec![0.into(), 0.into(), 595.into(), 842.into()],
+        });
+        doc.objects.insert(
+            pages_id,
+            lopdf::Object::Dictionary(dictionary! {
+                "Type" => "Pages",
+                "Kids" => vec![page_id.into()],
+                "Count" => 1,
+            }),
+        );
+        let catalog_id = doc.add_object(dictionary! {
+            "Type" => "Catalog",
+            "Pages" => pages_id,
+        });
+        doc.trailer.set("Root", catalog_id);
+        doc.save(&pdf_path).unwrap();
+
+        let extracted = extract_pdf(&pdf_path).unwrap();
+        assert!(!extracted.is_scanned_pdf);
+        assert!(
+            extracted.text.contains("PDFIUM_XOBJECT_FALLBACK_OK"),
+            "expected PDFium fallback text, got: {:?}",
+            extracted.text
+        );
     }
 }

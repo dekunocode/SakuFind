@@ -31,13 +31,17 @@ gpui_platform = "0.3.0"
 ignore = "0.4"
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp", "bmp"] }
 lopdf = "0.48"
+memchr = "2"
+notify = { version = "9", default-features = false }
 pdfium-render = { version = "0.9", default-features = false, features = ["pdfium_7543", "image_latest", "thread_safe"] }
 raw-window-handle = "0.6"
 rayon = "1.12"
 regex = "1"
 rfd = "0.18"
+roaring = "0.12"
 roxmltree = "0.21"
 rusqlite = { version = "0.35", features = ["bundled"] }
+rustc-hash = "2"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 sha2 = "0.10"

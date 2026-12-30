@@ -1,7 +1,7 @@
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::{Arc, Condvar, Mutex, RwLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use ignore::WalkBuilder;
@@ -9,13 +9,17 @@ use rayon::prelude::*;
 use rusqlite::types::Value;
 use rusqlite::{Connection, OpenFlags, OptionalExtension, params, params_from_iter};
 
-use crate::core::extract::extract_document;
-use crate::core::search::{
-    SearchQuery, build_snippet, matches_text_query, merge_hybrid_hits, scan_filenames_parallel,
-};
+use crate::core::bigram_index::{BigramDocMeta, BigramIndex};
+use crate::core::extract::extract_document_cancellable;
+use crate::core::file_index::{FileIndex, FileIndexRecord, derive_root_display};
+use crate::core::search::{SearchQuery, build_snippet, matches_text_query, merge_hybrid_hits};
 use crate::core::types::{
     FileKind, HitSource, IndexStats, SearchHit, SearchScope, SizeFilter, SyncSummary,
     is_cloud_only_metadata, normalize_path_key, relative_display,
+};
+use crate::core::watcher::{
+    DEFAULT_WATCH_DEBOUNCE_MS, EXCLUDED_DIR_NAMES, FolderWatcher, WatchBatch,
+    is_path_ignored_in_root,
 };
 
 /// Current SQLite schema version:
@@ -26,6 +30,12 @@ pub const SCHEMA_VERSION: i64 = 2;
 
 /// Number of files extracted & committed per transaction batch during `sync_folder`.
 const SYNC_BATCH_SIZE: usize = 200;
+/// Number of documents streamed per parallel batch while building `BigramIndex` on startup.
+const BIGRAM_LOAD_BATCH_SIZE: usize = 512;
+/// Candidate threshold above which pure >=3-char queries delegate to FTS5 `bm25()`/`snippet()`.
+const BIGRAM_DIRECT_PK_THRESHOLD: usize = 120;
+/// Primary-key batch size for Stage-2 SQLite `doc_content` lookups.
+const STAGE2_PK_BATCH_SIZE: usize = 64;
 
 const WRITER_PRAGMAS: &str = "
 PRAGMA journal_mode = WAL;
@@ -166,6 +176,120 @@ impl IndexDb {
         }
     }
 
+    /// Loads all file metadata from SQLite `files` into a compact in-memory SoA `FileIndex`.
+    pub fn load_file_index(&self) -> Result<FileIndex, String> {
+        let count: usize = self
+            .conn
+            .query_row("SELECT COUNT(*) FROM files", [], |r| r.get::<_, i64>(0))
+            .unwrap_or(0)
+            .max(0) as usize;
+        let mut idx = FileIndex::with_capacity(count);
+        let mut root_displays: HashMap<String, String> = HashMap::new();
+
+        let mut stmt = self
+            .conn
+            .prepare(
+                "SELECT root, path, display_path, rel_path, ext, kind, size, mtime_secs, is_scanned_pdf, has_content
+                 FROM files",
+            )
+            .map_err(|e| format!("prepare load_file_index: {e}"))?;
+        let mut rows = stmt
+            .query([])
+            .map_err(|e| format!("query load_file_index: {e}"))?;
+
+        while let Some(row) = rows
+            .next()
+            .map_err(|e| format!("step load_file_index: {e}"))?
+        {
+            let root_key: String = row.get(0).unwrap_or_default();
+            let path_key: String = row.get(1).unwrap_or_default();
+            let display_path: String = row.get(2).unwrap_or_default();
+            let rel_path: String = row.get(3).unwrap_or_default();
+            let ext: String = row.get(4).unwrap_or_default();
+            let kind_str: String = row.get(5).unwrap_or_default();
+            let size = row.get::<_, i64>(6).unwrap_or(0).max(0) as u64;
+            let mtime_secs: i64 = row.get(7).unwrap_or(0);
+            let is_scanned_pdf = row.get::<_, i64>(8).unwrap_or(0) != 0;
+            let has_content = row.get::<_, i64>(9).unwrap_or(0) != 0;
+
+            let root_display = root_displays
+                .entry(root_key.clone())
+                .or_insert_with(|| derive_root_display(&root_key, &display_path, &rel_path))
+                .clone();
+
+            idx.upsert(&FileIndexRecord {
+                root_key,
+                root_display,
+                path_key,
+                rel_path,
+                ext,
+                kind: FileKind::from_db_str(&kind_str),
+                size,
+                mtime_secs,
+                is_scanned_pdf,
+                has_content,
+            });
+        }
+        Ok(idx)
+    }
+
+    /// Streams `doc_content JOIN files` in batches to construct the in-memory `BigramIndex`
+    /// without retaining document bodies in RAM. Checks `cancel` between batches.
+    pub fn load_bigram_index(&self, cancel: &AtomicBool) -> Result<BigramIndex, String> {
+        let mut bi = BigramIndex::new();
+        let mut stmt = self
+            .conn
+            .prepare(
+                "SELECT c.id, f.path, f.root, f.ext, f.kind, f.size, f.mtime_secs, c.content
+                 FROM doc_content c
+                 JOIN files f ON f.path = c.path",
+            )
+            .map_err(|e| format!("prepare load_bigram_index: {e}"))?;
+        let mut rows = stmt
+            .query([])
+            .map_err(|e| format!("query load_bigram_index: {e}"))?;
+
+        let mut batch: Vec<(u32, BigramDocMeta, String)> =
+            Vec::with_capacity(BIGRAM_LOAD_BATCH_SIZE);
+
+        while let Some(row) = rows
+            .next()
+            .map_err(|e| format!("step load_bigram_index: {e}"))?
+        {
+            if cancel.load(Ordering::Relaxed) {
+                return Ok(bi);
+            }
+            let doc_id_i64: i64 = row.get(0).unwrap_or(0);
+            if doc_id_i64 <= 0 || doc_id_i64 > u32::MAX as i64 {
+                continue;
+            }
+            let content: String = row.get(7).unwrap_or_default();
+            if content.is_empty() {
+                continue;
+            }
+            let meta = BigramDocMeta {
+                path_key: row.get(1).unwrap_or_default(),
+                root_key: row.get(2).unwrap_or_default(),
+                ext: row.get(3).unwrap_or_default(),
+                kind: FileKind::from_db_str(&row.get::<_, String>(4).unwrap_or_default()),
+                size: row.get::<_, i64>(5).unwrap_or(0).max(0) as u64,
+                mtime_secs: row.get(6).unwrap_or(0),
+            };
+            batch.push((doc_id_i64 as u32, meta, content));
+
+            if batch.len() >= BIGRAM_LOAD_BATCH_SIZE {
+                bi.insert_batch_parallel(std::mem::take(&mut batch));
+            }
+        }
+        if !batch.is_empty() && !cancel.load(Ordering::Relaxed) {
+            bi.insert_batch_parallel(batch);
+        }
+        if !cancel.load(Ordering::Relaxed) {
+            bi.optimize_memory();
+        }
+        Ok(bi)
+    }
+
     /// Removes all cached rows belonging to `root`.
     /// Deletions from `doc_content` trigger O(1) rowid-based FTS5 deletions automatically.
     pub fn remove_root(&mut self, root: &Path) -> Result<usize, String> {
@@ -223,20 +347,35 @@ impl IndexDb {
         row.map(|(text, scanned)| (text, scanned != 0))
     }
 
-    /// Incrementally synchronizes `root`: compares `path + mtime + size` against SQLite cache,
-    /// skips OneDrive cloud-only placeholders without hydrating them, extracts modified files
-    /// in parallel via `rayon`, and commits in 200-file batches with cancellation checks.
+    /// Incrementally synchronizes `root` against SQLite only.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn sync_folder(
         &mut self,
         root: &Path,
         respect_gitignore: bool,
         cancel: &Arc<AtomicBool>,
     ) -> Result<SyncSummary, String> {
+        self.sync_folder_with_indexes(root, respect_gitignore, cancel, None, None, None)
+    }
+
+    /// Incrementally synchronizes `root` against SQLite AND immediately reflects each committed
+    /// batch into the shared in-memory `FileIndex` (B1) and `BigramIndex` (B3) so files become
+    /// searchable progressively while syncing.
+    pub fn sync_folder_with_indexes(
+        &mut self,
+        root: &Path,
+        respect_gitignore: bool,
+        cancel: &Arc<AtomicBool>,
+        file_index: Option<&Arc<RwLock<Arc<FileIndex>>>>,
+        bigram_index: Option<&Arc<RwLock<Option<Arc<BigramIndex>>>>>,
+        on_batch_progress: Option<&dyn Fn(IndexStats)>,
+    ) -> Result<SyncSummary, String> {
         if !root.is_dir() {
             return Err(format!("folder not found: {}", root.display()));
         }
 
         let root_key = normalize_path_key(root);
+        let root_display = root.to_string_lossy().to_string();
 
         // Load existing (path -> (mtime_secs, size)) for this root
         let mut existing: HashMap<String, (i64, u64)> = HashMap::new();
@@ -259,86 +398,7 @@ impl IndexDb {
             }
         }
 
-        // Parallel walk with thread-local batching (single mutex lock per worker thread)
-        let discovered: Mutex<Vec<DiscoveredFile>> = Mutex::new(Vec::new());
-        let cancel_walk = Arc::clone(cancel);
-        let root_owned = root.to_path_buf();
-
-        let mut builder = WalkBuilder::new(&root_owned);
-        builder
-            .hidden(false)
-            .git_ignore(respect_gitignore)
-            .git_global(respect_gitignore)
-            .git_exclude(respect_gitignore)
-            .ignore(respect_gitignore)
-            .parents(respect_gitignore)
-            .filter_entry(|entry| {
-                if entry.file_type().is_some_and(|ft| ft.is_dir())
-                    && let Some(name) = entry.file_name().to_str()
-                {
-                    return !matches!(name, ".git" | "node_modules" | "target" | ".svn" | ".hg");
-                }
-                true
-            });
-
-        builder.build_parallel().run(|| {
-            let cancel_inner = Arc::clone(&cancel_walk);
-            let root_ref = root_owned.clone();
-            let mut local_batch = LocalDiscoveredBatch {
-                local: Vec::new(),
-                shared: &discovered,
-            };
-            Box::new(move |entry| {
-                if cancel_inner.load(Ordering::Relaxed) {
-                    return ignore::WalkState::Quit;
-                }
-                let Ok(ent) = entry else {
-                    return ignore::WalkState::Continue;
-                };
-                if !ent.file_type().is_some_and(|ft| ft.is_file()) {
-                    return ignore::WalkState::Continue;
-                }
-                let meta_res = ent.metadata();
-                let path = ent.into_path();
-                let Ok(meta) = meta_res.or_else(|_| std::fs::metadata(&path)) else {
-                    return ignore::WalkState::Continue;
-                };
-                let is_cloud_only = is_cloud_only_metadata(&meta);
-                let size = meta.len();
-                let mtime_secs = meta
-                    .modified()
-                    .ok()
-                    .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
-                    .map_or(0, |d| d.as_secs() as i64);
-                let filename = path
-                    .file_name()
-                    .and_then(|s| s.to_str())
-                    .unwrap_or_default()
-                    .to_string();
-                let ext = path
-                    .extension()
-                    .and_then(|s| s.to_str())
-                    .unwrap_or_default()
-                    .to_ascii_lowercase();
-                let kind = FileKind::from_path(&path);
-                let key = normalize_path_key(&path);
-                let rel_path = relative_display(&root_ref, &path);
-
-                local_batch.local.push(DiscoveredFile {
-                    key,
-                    path,
-                    rel_path,
-                    filename,
-                    ext,
-                    kind,
-                    size,
-                    mtime_secs,
-                    is_cloud_only,
-                });
-                ignore::WalkState::Continue
-            })
-        });
-
+        let files = discover_files_in_root(root, root, respect_gitignore, cancel);
         if cancel.load(Ordering::Relaxed) {
             return Ok(SyncSummary {
                 scanned: 0,
@@ -348,7 +408,6 @@ impl IndexDb {
             });
         }
 
-        let files = discovered.into_inner().unwrap_or_default();
         let scanned = files.len();
 
         let mut seen_keys: HashSet<String> = HashSet::with_capacity(files.len());
@@ -402,10 +461,26 @@ impl IndexDb {
                 }
             }
             tx.commit().map_err(|e| format!("commit delete tx: {e}"))?;
+
+            if let Some(fi) = file_index {
+                update_file_index(fi, |idx| {
+                    for key in del_chunk {
+                        idx.remove_by_path_key(key);
+                    }
+                });
+            }
+            if let Some(bi) = bigram_index {
+                update_bigram_index(bi, |idx| {
+                    for key in del_chunk {
+                        idx.remove_by_path_key(key);
+                    }
+                });
+            }
         }
 
         // Chunked parallel extraction + chunked commits (200 files per batch):
-        // keeps memory bounded, allows concurrent WAL reads mid-sync, and preserves progress on cancel.
+        // keeps memory bounded, allows concurrent WAL reads mid-sync, preserves progress on cancel,
+        // and immediately publishes every committed batch into FileIndex + BigramIndex!
         let extracted_total = AtomicUsize::new(0);
         for chunk in to_update.chunks(SYNC_BATCH_SIZE) {
             if cancel.load(Ordering::Relaxed) {
@@ -420,7 +495,7 @@ impl IndexDb {
                     if f.is_cloud_only || !f.kind.is_content_indexable() {
                         Some((f, String::new(), false))
                     } else {
-                        match extract_document(&f.path) {
+                        match extract_document_cancellable(&f.path, cancel) {
                             Ok(doc) => {
                                 if !doc.text.is_empty() {
                                     extracted_total.fetch_add(1, Ordering::Relaxed);
@@ -440,71 +515,19 @@ impl IndexDb {
                 continue;
             }
 
-            let now_secs = SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .map_or(0, |d| d.as_secs() as i64);
+            let committed = self.commit_extracted_batch(
+                &root_key,
+                &root_display,
+                &extracted_batch,
+                file_index,
+                bigram_index,
+            )?;
 
-            let tx = self
-                .conn
-                .transaction()
-                .map_err(|e| format!("begin sync batch tx: {e}"))?;
+            if committed > 0
+                && let Some(cb) = on_batch_progress
             {
-                let mut upsert_file = tx
-                    .prepare(
-                        "INSERT INTO files (root, path, display_path, rel_path, filename, ext, kind, size, mtime_secs, is_scanned_pdf, has_content, indexed_at)
-                         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)
-                         ON CONFLICT(path) DO UPDATE SET
-                           root = excluded.root,
-                           display_path = excluded.display_path,
-                           rel_path = excluded.rel_path,
-                           filename = excluded.filename,
-                           ext = excluded.ext,
-                           kind = excluded.kind,
-                           size = excluded.size,
-                           mtime_secs = excluded.mtime_secs,
-                           is_scanned_pdf = excluded.is_scanned_pdf,
-                           has_content = excluded.has_content,
-                           indexed_at = excluded.indexed_at",
-                    )
-                    .map_err(|e| format!("prep upsert_file: {e}"))?;
-                let mut upsert_content = tx
-                    .prepare(
-                        "INSERT INTO doc_content (path, filename, content) VALUES (?1, ?2, ?3)
-                         ON CONFLICT(path) DO UPDATE SET
-                           filename = excluded.filename,
-                           content = excluded.content",
-                    )
-                    .map_err(|e| format!("prep upsert_content: {e}"))?;
-                let mut del_content = tx
-                    .prepare("DELETE FROM doc_content WHERE path = ?1")
-                    .map_err(|e| format!("prep del_content: {e}"))?;
-
-                for (f, content, is_scanned_pdf) in &extracted_batch {
-                    let has_content = !content.is_empty();
-                    let display_path = f.path.to_string_lossy().to_string();
-                    let _ = upsert_file.execute(params![
-                        root_key,
-                        f.key,
-                        display_path,
-                        f.rel_path,
-                        f.filename,
-                        f.ext,
-                        f.kind.as_db_str(),
-                        f.size as i64,
-                        f.mtime_secs,
-                        i32::from(*is_scanned_pdf),
-                        i32::from(has_content),
-                        now_secs,
-                    ]);
-                    if has_content {
-                        let _ = upsert_content.execute(params![f.key, f.filename, content]);
-                    } else {
-                        let _ = del_content.execute([&f.key]);
-                    }
-                }
+                cb(self.stats());
             }
-            tx.commit()
-                .map_err(|e| format!("commit sync batch tx: {e}"))?;
         }
 
         Ok(SyncSummary {
@@ -515,9 +538,338 @@ impl IndexDb {
         })
     }
 
-    /// Searches indexed document contents via external-content FTS5 trigram with SQL-side
-    /// metadata filtering, `bm25()` ranking, and `snippet()` extraction (zero full-body copy
-    /// on standard FTS5 queries), with streaming fallback for 1–2 char terms and regex mode.
+    /// Commits a batch of extracted files to SQLite (with fresh AUTOINCREMENT `doc_id`s on
+    /// `doc_content`) and mirrors the changes into `FileIndex` + `BigramIndex`.
+    fn commit_extracted_batch(
+        &mut self,
+        root_key: &str,
+        root_display: &str,
+        extracted_batch: &[(&DiscoveredFile, String, bool)],
+        file_index: Option<&Arc<RwLock<Arc<FileIndex>>>>,
+        bigram_index: Option<&Arc<RwLock<Option<Arc<BigramIndex>>>>>,
+    ) -> Result<usize, String> {
+        let now_secs = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |d| d.as_secs() as i64);
+
+        let mut file_records: Vec<FileIndexRecord> = Vec::with_capacity(extracted_batch.len());
+        let mut bigram_upserts: Vec<(u32, BigramDocMeta, String)> = Vec::new();
+        let mut bigram_removals: Vec<String> = Vec::new();
+
+        let tx = self
+            .conn
+            .transaction()
+            .map_err(|e| format!("begin sync batch tx: {e}"))?;
+        {
+            let mut upsert_file = tx
+                .prepare(
+                    "INSERT INTO files (root, path, display_path, rel_path, filename, ext, kind, size, mtime_secs, is_scanned_pdf, has_content, indexed_at)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)
+                     ON CONFLICT(path) DO UPDATE SET
+                       root = excluded.root,
+                       display_path = excluded.display_path,
+                       rel_path = excluded.rel_path,
+                       filename = excluded.filename,
+                       ext = excluded.ext,
+                       kind = excluded.kind,
+                       size = excluded.size,
+                       mtime_secs = excluded.mtime_secs,
+                       is_scanned_pdf = excluded.is_scanned_pdf,
+                       has_content = excluded.has_content,
+                       indexed_at = excluded.indexed_at",
+                )
+                .map_err(|e| format!("prep upsert_file: {e}"))?;
+            let mut del_content = tx
+                .prepare("DELETE FROM doc_content WHERE path = ?1")
+                .map_err(|e| format!("prep del_content: {e}"))?;
+            let mut ins_content = tx
+                .prepare("INSERT INTO doc_content (path, filename, content) VALUES (?1, ?2, ?3)")
+                .map_err(|e| format!("prep ins_content: {e}"))?;
+
+            for (f, content, is_scanned_pdf) in extracted_batch {
+                let has_content = !content.is_empty();
+                let display_path = f.path.to_string_lossy().to_string();
+                let _ = upsert_file.execute(params![
+                    root_key,
+                    f.key,
+                    display_path,
+                    f.rel_path,
+                    f.filename,
+                    f.ext,
+                    f.kind.as_db_str(),
+                    f.size as i64,
+                    f.mtime_secs,
+                    i32::from(*is_scanned_pdf),
+                    i32::from(has_content),
+                    now_secs,
+                ]);
+
+                // Always delete previous doc_content row so the new row gets a fresh AUTOINCREMENT id
+                // (enables O(1) tombstone retirement in BigramIndex and O(1) FTS5 trigger sync).
+                let _ = del_content.execute([&f.key]);
+                if has_content {
+                    if ins_content
+                        .execute(params![f.key, f.filename, content])
+                        .is_ok()
+                    {
+                        let new_id = tx.last_insert_rowid();
+                        if new_id > 0 && new_id <= u32::MAX as i64 && bigram_index.is_some() {
+                            bigram_upserts.push((
+                                new_id as u32,
+                                BigramDocMeta {
+                                    path_key: f.key.clone(),
+                                    root_key: root_key.to_string(),
+                                    ext: f.ext.clone(),
+                                    kind: f.kind,
+                                    size: f.size,
+                                    mtime_secs: f.mtime_secs,
+                                },
+                                content.clone(),
+                            ));
+                        }
+                    }
+                } else if bigram_index.is_some() {
+                    bigram_removals.push(f.key.clone());
+                }
+
+                if file_index.is_some() {
+                    file_records.push(FileIndexRecord {
+                        root_key: root_key.to_string(),
+                        root_display: root_display.to_string(),
+                        path_key: f.key.clone(),
+                        rel_path: f.rel_path.clone(),
+                        ext: f.ext.clone(),
+                        kind: f.kind,
+                        size: f.size,
+                        mtime_secs: f.mtime_secs,
+                        is_scanned_pdf: *is_scanned_pdf,
+                        has_content,
+                    });
+                }
+            }
+        }
+        tx.commit()
+            .map_err(|e| format!("commit sync batch tx: {e}"))?;
+
+        // Publish into in-memory indexes immediately after SQLite commit succeeds
+        if let Some(fi) = file_index
+            && !file_records.is_empty()
+        {
+            update_file_index(fi, |idx| {
+                for rec in &file_records {
+                    idx.upsert(rec);
+                }
+            });
+        }
+        if let Some(bi) = bigram_index
+            && (!bigram_upserts.is_empty() || !bigram_removals.is_empty())
+        {
+            // Extract tokens outside the write lock so search readers are never stalled
+            let extracted_tokens: Vec<_> = bigram_upserts
+                .into_par_iter()
+                .map(|(doc_id, meta, content)| BigramIndex::extract_tokens(doc_id, meta, &content))
+                .collect();
+            update_bigram_index(bi, |idx| {
+                for key in &bigram_removals {
+                    idx.remove_by_path_key(key);
+                }
+                for tok in extracted_tokens {
+                    idx.insert_extracted(tok);
+                }
+            });
+        }
+
+        Ok(extracted_batch.len())
+    }
+
+    /// Applies a debounced realtime `WatchBatch` (Create / Modify / Rename / Remove) to
+    /// SQLite, `FileIndex` (B1), and `BigramIndex` (B3) incrementally.
+    /// Returns `(upserted_count, removed_count)`.
+    pub fn apply_watcher_batch(
+        &mut self,
+        batch: &WatchBatch,
+        file_index: Option<&Arc<RwLock<Arc<FileIndex>>>>,
+        bigram_index: Option<&Arc<RwLock<Option<Arc<BigramIndex>>>>>,
+    ) -> Result<(usize, usize), String> {
+        if batch.items.is_empty() {
+            return Ok((0, 0));
+        }
+
+        let cancel_none = Arc::new(AtomicBool::new(false));
+        let mut to_remove_paths: Vec<(PathBuf, PathBuf)> = Vec::new();
+        let mut discovered_by_root: HashMap<String, (PathBuf, Vec<DiscoveredFile>)> =
+            HashMap::new();
+
+        for item in &batch.items {
+            if is_path_ignored_in_root(&item.root, &item.path, batch.respect_gitignore) {
+                to_remove_paths.push((item.root.clone(), item.path.clone()));
+                continue;
+            }
+
+            match std::fs::metadata(&item.path) {
+                Err(_) => {
+                    // Deleted file or deleted/renamed directory
+                    to_remove_paths.push((item.root.clone(), item.path.clone()));
+                }
+                Ok(meta) if meta.is_dir() => {
+                    // Created/moved directory: walk its subtree and collect files
+                    let root_key = normalize_path_key(&item.root);
+                    let files = discover_files_in_root(
+                        &item.root,
+                        &item.path,
+                        batch.respect_gitignore,
+                        &cancel_none,
+                    );
+                    let entry = discovered_by_root
+                        .entry(root_key)
+                        .or_insert_with(|| (item.root.clone(), Vec::new()));
+                    entry.1.extend(files);
+                }
+                Ok(meta) if meta.is_file() => {
+                    if let Some(df) = discovered_from_meta(&item.root, &item.path, &meta) {
+                        let root_key = normalize_path_key(&item.root);
+                        let entry = discovered_by_root
+                            .entry(root_key)
+                            .or_insert_with(|| (item.root.clone(), Vec::new()));
+                        entry.1.push(df);
+                    }
+                }
+                Ok(_) => {}
+            }
+        }
+
+        let mut removed_count = 0usize;
+        if !to_remove_paths.is_empty() {
+            let mut removed_exact_keys: Vec<String> = Vec::new();
+            let mut removed_dir_prefixes: Vec<(String, String, String)> = Vec::new();
+
+            let tx = self
+                .conn
+                .transaction()
+                .map_err(|e| format!("begin watch delete tx: {e}"))?;
+            {
+                let mut del_content_exact = tx
+                    .prepare("DELETE FROM doc_content WHERE path = ?1")
+                    .map_err(|e| format!("prep watch del content: {e}"))?;
+                let mut del_file_exact = tx
+                    .prepare("DELETE FROM files WHERE path = ?1")
+                    .map_err(|e| format!("prep watch del file: {e}"))?;
+                let mut del_content_prefix = tx
+                    .prepare("DELETE FROM doc_content WHERE path LIKE ?1 ESCAPE '\\'")
+                    .map_err(|e| format!("prep watch del content prefix: {e}"))?;
+                let mut del_file_prefix = tx
+                    .prepare("DELETE FROM files WHERE path LIKE ?1 ESCAPE '\\'")
+                    .map_err(|e| format!("prep watch del file prefix: {e}"))?;
+
+                for (root, path) in &to_remove_paths {
+                    let key = normalize_path_key(path);
+                    let _ = del_content_exact.execute([&key]);
+                    let n_exact = del_file_exact.execute([&key]).unwrap_or(0);
+                    if n_exact > 0 {
+                        removed_count += n_exact;
+                        removed_exact_keys.push(key.clone());
+                    }
+
+                    // Also remove nested files if `path` was a deleted/renamed directory
+                    let dir_prefix_like = format!("{}\\%", escape_like(key.trim_end_matches('\\')));
+                    let _ = del_content_prefix.execute([&dir_prefix_like]);
+                    let n_dir = del_file_prefix.execute([&dir_prefix_like]).unwrap_or(0);
+                    if n_dir > 0 {
+                        removed_count += n_dir;
+                        let root_key = normalize_path_key(root);
+                        let rel_lc = relative_display(root, path).to_lowercase();
+                        removed_dir_prefixes.push((root_key, rel_lc, key));
+                    }
+                }
+            }
+            tx.commit()
+                .map_err(|e| format!("commit watch delete tx: {e}"))?;
+
+            if let Some(fi) = file_index {
+                update_file_index(fi, |idx| {
+                    for k in &removed_exact_keys {
+                        idx.remove_by_path_key(k);
+                    }
+                    for (rk, rel_lc, _) in &removed_dir_prefixes {
+                        idx.remove_dir_prefix(rk, rel_lc);
+                    }
+                });
+            }
+            if let Some(bi) = bigram_index {
+                update_bigram_index(bi, |idx| {
+                    for k in &removed_exact_keys {
+                        idx.remove_by_path_key(k);
+                    }
+                    for (_, _, dir_key) in &removed_dir_prefixes {
+                        idx.remove_dir_prefix(dir_key);
+                    }
+                });
+            }
+        }
+
+        let mut upserted_count = 0usize;
+        for (root_key, (root_path, mut files)) in discovered_by_root {
+            // Deduplicate by normalized path key within the batch
+            let mut dedup: HashSet<String> = HashSet::with_capacity(files.len());
+            files.retain(|f| dedup.insert(f.key.clone()));
+
+            // Filter out unchanged files (same mtime + size in SQLite) to skip redundant extraction
+            let mut changed_files: Vec<DiscoveredFile> = Vec::with_capacity(files.len());
+            {
+                let mut check_stmt = self
+                    .conn
+                    .prepare("SELECT mtime_secs, size FROM files WHERE path = ?1")
+                    .map_err(|e| format!("prep watch check: {e}"))?;
+                for f in files {
+                    let unchanged = check_stmt
+                        .query_row([&f.key], |r| {
+                            Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?.max(0) as u64))
+                        })
+                        .optional()
+                        .ok()
+                        .flatten()
+                        .is_some_and(|(m, s)| m == f.mtime_secs && s == f.size);
+                    if !unchanged {
+                        changed_files.push(f);
+                    }
+                }
+            }
+
+            if changed_files.is_empty() {
+                continue;
+            }
+
+            let root_display = root_path.to_string_lossy().to_string();
+            for chunk in changed_files.chunks(SYNC_BATCH_SIZE) {
+                let extracted_batch: Vec<(&DiscoveredFile, String, bool)> = chunk
+                    .par_iter()
+                    .map(|f| {
+                        if f.is_cloud_only || !f.kind.is_content_indexable() {
+                            (f, String::new(), false)
+                        } else {
+                            match extract_document_cancellable(&f.path, &cancel_none) {
+                                Ok(doc) => (f, doc.text, doc.is_scanned_pdf),
+                                Err(_) => (f, String::new(), false),
+                            }
+                        }
+                    })
+                    .collect();
+
+                upserted_count += self.commit_extracted_batch(
+                    &root_key,
+                    &root_display,
+                    &extracted_batch,
+                    file_index,
+                    bigram_index,
+                )?;
+            }
+        }
+
+        Ok((upserted_count, removed_count))
+    }
+
+    /// Searches indexed document contents using SQLite directly (FTS5 v2 / LIKE / Regex).
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn search_content(
         &self,
         roots: &[PathBuf],
@@ -525,8 +877,48 @@ impl IndexDb {
         cancel: &Arc<AtomicBool>,
         max_results: usize,
     ) -> Result<Vec<SearchHit>, String> {
+        self.search_content_with_bigram(roots, query, None, cancel, max_results)
+    }
+
+    /// Two-stage hybrid content search combining the in-memory `BigramIndex` (RoaringBitmap)
+    /// with SQLite primary-key fetches and FTS5 v2 `bm25()` ranking:
+    /// - 1–2 char Japanese queries (alone or mixed with 3+ char terms): Stage-1 RoaringBitmap
+    ///   narrows candidates in < 1 ms, Stage-2 fetches only those `doc_id`s by primary key.
+    /// - 3+ char queries with <= 120 candidates (or 0 candidates): Stage-1 + PK lookup.
+    /// - 3+ char queries with > 120 candidates (or while `BigramIndex` is still warming up):
+    ///   falls back to SQLite external-content FTS5 v2 `bm25()` + `snippet()`.
+    pub fn search_content_with_bigram(
+        &self,
+        roots: &[PathBuf],
+        query: &SearchQuery,
+        bigram: Option<&BigramIndex>,
+        cancel: &Arc<AtomicBool>,
+        max_results: usize,
+    ) -> Result<Vec<SearchHit>, String> {
         if roots.is_empty() || !query.has_text_criteria() || max_results == 0 {
             return Ok(Vec::new());
+        }
+        if cancel.load(Ordering::Relaxed) {
+            return Ok(Vec::new());
+        }
+
+        // Fast Stage-1 RoaringBitmap path for all non-regex queries once BigramIndex is ready
+        if query.regex.is_none()
+            && let Some(bi) = bigram
+            && let Some(cand) = bi.query_candidates(roots, query)
+        {
+            if cand.total_candidates == 0 {
+                return Ok(Vec::new());
+            }
+            let has_short_term = query
+                .include_terms
+                .iter()
+                .any(|t| t.chars().count() < 3);
+            if has_short_term || cand.total_candidates <= BIGRAM_DIRECT_PK_THRESHOLD {
+                return self.search_content_by_doc_ids(&cand.doc_ids, query, cancel, max_results);
+            }
+            // High-cardinality pure >=3-char query: FTS5 v2 `bm25()` + `snippet()` avoids reading
+            // hundreds of full document bodies and provides BM25 relevance ordering.
         }
 
         let root_keys: Vec<String> = {
@@ -545,7 +937,6 @@ impl IndexDb {
             .duration_since(UNIX_EPOCH)
             .map_or(0, |d| d.as_secs() as i64);
 
-        // Tokens with >= 3 Unicode scalar values can leverage FTS5 trigram index directly.
         let (trigram_terms, short_terms): (Vec<&String>, Vec<&String>) = if query.regex.is_some() {
             (Vec::new(), Vec::new())
         } else {
@@ -581,6 +972,110 @@ impl IndexDb {
         self.search_content_regex(&root_keys, query, now_secs, cancel, max_results)
     }
 
+    /// Stage-2 search: fetches only candidate `doc_content.id` rows by primary key in small
+    /// batches, verifies exact phrase/exclude rules, and generates section-aware snippets.
+    pub fn search_content_by_doc_ids(
+        &self,
+        candidate_ids: &[u32],
+        query: &SearchQuery,
+        cancel: &AtomicBool,
+        max_results: usize,
+    ) -> Result<Vec<SearchHit>, String> {
+        if candidate_ids.is_empty() || max_results == 0 {
+            return Ok(Vec::new());
+        }
+
+        let mut hits: Vec<SearchHit> = Vec::with_capacity(candidate_ids.len().min(max_results));
+
+        for chunk in candidate_ids.chunks(STAGE2_PK_BATCH_SIZE) {
+            if cancel.load(Ordering::Relaxed) {
+                return Ok(Vec::new());
+            }
+
+            let mut sql = String::from(
+                "SELECT c.id, f.display_path, f.rel_path, f.filename, f.kind,
+                        f.size, f.mtime_secs, f.is_scanned_pdf, c.content
+                 FROM doc_content c
+                 JOIN files f ON f.path = c.path
+                 WHERE c.id IN (",
+            );
+            let mut params_vec: Vec<Value> = Vec::with_capacity(chunk.len());
+            for (idx, &id) in chunk.iter().enumerate() {
+                if idx > 0 {
+                    sql.push(',');
+                }
+                sql.push('?');
+                params_vec.push(Value::Integer(i64::from(id)));
+            }
+            sql.push(')');
+
+            let mut stmt = self
+                .conn
+                .prepare(&sql)
+                .map_err(|e| format!("prepare stage2 pk query: {e}"))?;
+            let mut rows = stmt
+                .query(params_from_iter(params_vec))
+                .map_err(|e| format!("run stage2 pk query: {e}"))?;
+
+            // Collect into small map to preserve candidate ordering (mtime DESC)
+            let mut fetched: HashMap<u32, SearchHit> = HashMap::with_capacity(chunk.len());
+            while let Some(row) = rows
+                .next()
+                .map_err(|e| format!("step stage2 pk query: {e}"))?
+            {
+                if cancel.load(Ordering::Relaxed) {
+                    return Ok(Vec::new());
+                }
+                let doc_id = row.get::<_, i64>(0).unwrap_or(0).max(0) as u32;
+                let content: String = row.get(8).unwrap_or_default();
+                if !matches_text_query(&content, query) {
+                    continue;
+                }
+                let snippet = build_snippet(&content, query);
+                let display_path: String = row.get(1).unwrap_or_default();
+                let rel_path: String = row.get(2).unwrap_or_default();
+                let filename: String = row.get(3).unwrap_or_default();
+                let kind_str: String = row.get(4).unwrap_or_default();
+                let size = row.get::<_, i64>(5).unwrap_or(0).max(0) as u64;
+                let mtime_secs: i64 = row.get(6).unwrap_or(0);
+                let is_scanned_pdf = row.get::<_, i64>(7).unwrap_or(0) != 0;
+
+                // Lightweight frequency boost (capped at +20) for ranking among Stage-2 hits
+                let freq_boost = query
+                    .highlight_regex
+                    .as_ref()
+                    .map_or(0, |re| re.find_iter(&content).take(10).count() as i32 * 2);
+
+                fetched.insert(
+                    doc_id,
+                    SearchHit::new(
+                        PathBuf::from(display_path),
+                        rel_path,
+                        filename,
+                        FileKind::from_db_str(&kind_str),
+                        size,
+                        mtime_secs,
+                        HitSource::Content,
+                        snippet,
+                        is_scanned_pdf,
+                        65 + freq_boost,
+                    ),
+                );
+            }
+
+            for &id in chunk {
+                if let Some(hit) = fetched.remove(&id) {
+                    hits.push(hit);
+                    if hits.len() >= max_results {
+                        return Ok(hits);
+                    }
+                }
+            }
+        }
+
+        Ok(hits)
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn search_content_fts5(
         &self,
@@ -598,8 +1093,6 @@ impl IndexDb {
             .collect::<Vec<_>>()
             .join(" AND ");
 
-        // SQLite's lower() only folds ASCII; verify in Rust only if a residual short/exclude term
-        // contains cased non-ASCII letters (e.g. accented Latin). Japanese & ASCII are exact in SQL.
         let needs_unicode_verify = short_terms
             .iter()
             .copied()
@@ -864,15 +1357,127 @@ impl IndexDb {
     }
 }
 
+fn discover_files_in_root(
+    root: &Path,
+    walk_target: &Path,
+    respect_gitignore: bool,
+    cancel: &Arc<AtomicBool>,
+) -> Vec<DiscoveredFile> {
+    let discovered: Mutex<Vec<DiscoveredFile>> = Mutex::new(Vec::new());
+    let cancel_walk = Arc::clone(cancel);
+    let root_owned = root.to_path_buf();
+
+    let mut builder = WalkBuilder::new(walk_target);
+    builder
+        .hidden(false)
+        .git_ignore(respect_gitignore)
+        .git_global(respect_gitignore)
+        .git_exclude(respect_gitignore)
+        .ignore(respect_gitignore)
+        .parents(respect_gitignore)
+        .filter_entry(|entry| {
+            if entry.file_type().is_some_and(|ft| ft.is_dir())
+                && let Some(name) = entry.file_name().to_str()
+            {
+                return !EXCLUDED_DIR_NAMES.contains(&name);
+            }
+            true
+        });
+
+    builder.build_parallel().run(|| {
+        let cancel_inner = Arc::clone(&cancel_walk);
+        let root_ref = root_owned.clone();
+        let mut local_batch = LocalDiscoveredBatch {
+            local: Vec::new(),
+            shared: &discovered,
+        };
+        Box::new(move |entry| {
+            if cancel_inner.load(Ordering::Relaxed) {
+                return ignore::WalkState::Quit;
+            }
+            let Ok(ent) = entry else {
+                return ignore::WalkState::Continue;
+            };
+            if !ent.file_type().is_some_and(|ft| ft.is_file()) {
+                return ignore::WalkState::Continue;
+            }
+            let meta_res = ent.metadata();
+            let path = ent.into_path();
+            let Ok(meta) = meta_res.or_else(|_| std::fs::metadata(&path)) else {
+                return ignore::WalkState::Continue;
+            };
+            if let Some(df) = discovered_from_meta(&root_ref, &path, &meta) {
+                local_batch.local.push(df);
+            }
+            ignore::WalkState::Continue
+        })
+    });
+
+    discovered.into_inner().unwrap_or_default()
+}
+
+fn discovered_from_meta(
+    root: &Path,
+    path: &Path,
+    meta: &std::fs::Metadata,
+) -> Option<DiscoveredFile> {
+    let is_cloud_only = is_cloud_only_metadata(meta);
+    let size = meta.len();
+    let mtime_secs = meta
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+        .map_or(0, |d| d.as_secs() as i64);
+    let filename = path
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or_default()
+        .to_string();
+    let ext = path
+        .extension()
+        .and_then(|s| s.to_str())
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    let kind = FileKind::from_path(path);
+    let key = normalize_path_key(path);
+    let rel_path = relative_display(root, path);
+
+    Some(DiscoveredFile {
+        key,
+        path: path.to_path_buf(),
+        rel_path,
+        filename,
+        ext,
+        kind,
+        size,
+        mtime_secs,
+        is_cloud_only,
+    })
+}
+
+fn update_file_index(shared: &Arc<RwLock<Arc<FileIndex>>>, f: impl FnOnce(&mut FileIndex)) {
+    let mut guard = shared.write().unwrap_or_else(|e| e.into_inner());
+    let inner = Arc::make_mut(&mut *guard);
+    f(inner);
+}
+
+fn update_bigram_index(
+    shared: &Arc<RwLock<Option<Arc<BigramIndex>>>>,
+    f: impl FnOnce(&mut BigramIndex),
+) {
+    let mut guard = shared.write().unwrap_or_else(|e| e.into_inner());
+    if let Some(ref mut arc) = *guard {
+        let inner = Arc::make_mut(arc);
+        f(inner);
+    }
+}
+
 /// Initializes a brand-new v2 schema or safely migrates a v1 database to v2 external-content FTS5.
-/// If a legacy database is corrupted or partially migrated, falls back to clean v2 rebuild so the
-/// application never crashes on startup.
 fn ensure_schema_v2(conn: &mut Connection) -> Result<(), String> {
     let version: i64 = conn
         .query_row("PRAGMA user_version", [], |r| r.get(0))
         .unwrap_or(0);
     if version >= SCHEMA_VERSION {
-        // Ensure tables/triggers exist defensively (fast IF NOT EXISTS checks)
         conn.execute_batch(SCHEMA_V2_TABLES_AND_INDEXES)
             .map_err(|e| format!("verify v2 schema: {e}"))?;
         conn.execute_batch(SCHEMA_V2_TRIGGERS)
@@ -898,7 +1503,6 @@ fn ensure_schema_v2(conn: &mut Connection) -> Result<(), String> {
         != 0;
 
     if !has_legacy_content && !has_legacy_files {
-        // Fresh database
         let tx = conn
             .transaction()
             .map_err(|e| format!("begin init tx: {e}"))?;
@@ -912,9 +1516,7 @@ fn ensure_schema_v2(conn: &mut Connection) -> Result<(), String> {
         return Ok(());
     }
 
-    // Attempt lossless v1 -> v2 migration; if anything fails, cleanly rebuild empty v2 schema.
     if migrate_v1_to_v2(conn).is_ok() {
-        // Reclaim space freed by removing standalone doc_fts duplicate text
         let _ = conn.execute_batch("VACUUM;");
         return Ok(());
     }
@@ -1081,7 +1683,6 @@ fn append_metadata_where(
 }
 
 fn bm25_to_score(rank: f64) -> i32 {
-    // SQLite bm25() returns negative values where more negative = more relevant.
     let boost = (-rank).clamp(0.0, 35.0);
     (60.0 + boost).round() as i32
 }
@@ -1134,13 +1735,25 @@ impl Drop for LocalDiscoveredBatch<'_> {
 }
 
 // ============================================================================
-// Resident DB Worker Pool (Writer + Dedicated Search Reader + Preview Reader)
+// Resident DB Worker Pool + In-Memory Indexes (B1/B3) + Realtime Watcher (B2)
 // ============================================================================
 
 /// Incremental batch streamed from the resident search worker back to the UI.
 pub enum SearchBatch {
     Filename(Vec<SearchHit>),
     Final(Vec<SearchHit>),
+}
+
+/// Asynchronous notifications pushed to the UI when background indexing or the
+/// realtime filesystem watcher updates the in-memory & SQLite indexes.
+#[derive(Debug, Clone)]
+pub enum DbEvent {
+    IndexUpdated {
+        stats: IndexStats,
+        /// `true` when changes came from the realtime watcher or progressive initial sync
+        /// so the UI should refresh active search results seamlessly.
+        trigger_refresh: bool,
+    },
 }
 
 enum WriterCmd {
@@ -1150,6 +1763,7 @@ enum WriterCmd {
         cancel: Arc<AtomicBool>,
         reply: async_channel::Sender<Result<(IndexStats, usize, usize), String>>,
     },
+    ApplyWatcherBatch(WatchBatch),
     RemoveRoot {
         root: PathBuf,
         reply: async_channel::Sender<IndexStats>,
@@ -1164,7 +1778,6 @@ enum SearchCmd {
     HybridSearch {
         roots: Vec<PathBuf>,
         query: Box<SearchQuery>,
-        respect_gitignore: bool,
         cancel: Arc<AtomicBool>,
         max_results: usize,
         reply: async_channel::Sender<SearchBatch>,
@@ -1218,29 +1831,54 @@ impl DbInitLatch {
     }
 }
 
-/// Handle to resident SQLite worker threads that keep read-write and read-only (`query_only = ON`)
-/// connections hot across searches, previews, and incremental indexing without re-opening SQLite.
+/// Handle to resident SQLite worker threads, lock-free in-memory SoA `FileIndex` (B1),
+/// Japanese 1–2 char `BigramIndex` (B3), and realtime `FolderWatcher` (B2).
 #[derive(Clone)]
 pub struct DbService {
     writer_tx: async_channel::Sender<WriterCmd>,
     search_tx: async_channel::Sender<SearchCmd>,
     preview_tx: async_channel::Sender<PreviewCmd>,
+    events_rx: async_channel::Receiver<DbEvent>,
+    shutdown_flag: Arc<AtomicBool>,
+    watcher: Arc<Mutex<Option<FolderWatcher>>>,
 }
 
 impl DbService {
-    /// Spawns the resident writer, search-reader, and preview-reader threads asynchronously.
-    /// Does not block the caller (UI thread) on SQLite I/O or schema migration.
+    /// Spawns resident workers, background in-memory index loaders, and the realtime watcher.
+    /// Does not block the UI thread on SQLite I/O or index loading.
     pub fn spawn(db_path: PathBuf) -> Self {
+        Self::spawn_with_debounce(db_path, Duration::from_millis(DEFAULT_WATCH_DEBOUNCE_MS))
+    }
+
+    pub fn spawn_with_debounce(db_path: PathBuf, watch_debounce: Duration) -> Self {
         let init_latch = Arc::new(DbInitLatch::new());
+        let file_index_ready = Arc::new(DbInitLatch::new());
+        let shutdown_flag = Arc::new(AtomicBool::new(false));
+
+        let shared_file_index: Arc<RwLock<Arc<FileIndex>>> =
+            Arc::new(RwLock::new(Arc::new(FileIndex::new())));
+        let shared_bigram_index: Arc<RwLock<Option<Arc<BigramIndex>>>> =
+            Arc::new(RwLock::new(None));
 
         let (writer_tx, writer_rx) = async_channel::unbounded::<WriterCmd>();
         let (search_tx, search_rx) = async_channel::unbounded::<SearchCmd>();
         let (preview_tx, preview_rx) = async_channel::unbounded::<PreviewCmd>();
+        let (events_tx, events_rx) = async_channel::unbounded::<DbEvent>();
 
-        // 1. Resident Writer Thread (initializes/migrates schema v2 off the UI thread)
+        // 1. Resident Writer Thread:
+        //    - Opens/migrates SQLite v2
+        //    - Loads compact SoA FileIndex -> signals `file_index_ready` immediately
+        //    - Streams BigramIndex in parallel batches (never duplicates full bodies)
+        //    - Processes folder syncs, realtime watcher batches, root removal, and cache clear
         {
             let path = db_path.clone();
             let latch = Arc::clone(&init_latch);
+            let fi_ready = Arc::clone(&file_index_ready);
+            let fi_shared = Arc::clone(&shared_file_index);
+            let bi_shared = Arc::clone(&shared_bigram_index);
+            let ev_tx = events_tx.clone();
+            let stop_flag = Arc::clone(&shutdown_flag);
+
             let _ = std::thread::Builder::new()
                 .name("db-writer".into())
                 .spawn(move || {
@@ -1250,10 +1888,53 @@ impl DbService {
                             Some(d)
                         }
                         Err(e) => {
-                            latch.signal(Err(e));
+                            latch.signal(Err(e.clone()));
+                            fi_ready.signal(Err(e));
                             None
                         }
                     };
+
+                    // Populate in-memory FileIndex first so filename search is ready within ms
+                    if let Some(ref conn) = db {
+                        match conn.load_file_index() {
+                            Ok(fi) => {
+                                let has_files = !fi.is_empty();
+                                {
+                                    let mut guard =
+                                        fi_shared.write().unwrap_or_else(|e| e.into_inner());
+                                    *guard = Arc::new(fi);
+                                }
+                                fi_ready.signal(Ok(()));
+                                if has_files {
+                                    let _ = ev_tx.try_send(DbEvent::IndexUpdated {
+                                        stats: conn.stats(),
+                                        trigger_refresh: false,
+                                    });
+                                }
+                            }
+                            Err(e) => {
+                                eprintln!("[SakuFind] warning: failed to load FileIndex: {e}");
+                                fi_ready.signal(Ok(()));
+                            }
+                        }
+
+                        // Populate in-memory BigramIndex asynchronously (streaming, cancellable)
+                        if !stop_flag.load(Ordering::Relaxed) {
+                            match conn.load_bigram_index(&stop_flag) {
+                                Ok(bi) => {
+                                    let mut guard =
+                                        bi_shared.write().unwrap_or_else(|e| e.into_inner());
+                                    *guard = Some(Arc::new(bi));
+                                }
+                                Err(e) => {
+                                    eprintln!("[SakuFind] warning: failed to load BigramIndex: {e}");
+                                    let mut guard =
+                                        bi_shared.write().unwrap_or_else(|e| e.into_inner());
+                                    *guard = Some(Arc::new(BigramIndex::new()));
+                                }
+                            }
+                        }
+                    }
 
                     while let Ok(cmd) = writer_rx.recv_blocking() {
                         match cmd {
@@ -1270,31 +1951,75 @@ impl DbService {
                                     Some(conn) => {
                                         let mut total_scanned = 0usize;
                                         let mut total_extracted = 0usize;
+                                        let ev_progress = ev_tx.clone();
+                                        let progress_cb = |stats: IndexStats| {
+                                            let _ = ev_progress.try_send(DbEvent::IndexUpdated {
+                                                stats,
+                                                trigger_refresh: true,
+                                            });
+                                        };
                                         for root in &roots {
-                                            if cancel.load(Ordering::Relaxed) {
+                                            if cancel.load(Ordering::Relaxed)
+                                                || stop_flag.load(Ordering::Relaxed)
+                                            {
                                                 break;
                                             }
-                                            if let Ok(summary) =
-                                                conn.sync_folder(root, respect_gitignore, &cancel)
-                                            {
+                                            if let Ok(summary) = conn.sync_folder_with_indexes(
+                                                root,
+                                                respect_gitignore,
+                                                &cancel,
+                                                Some(&fi_shared),
+                                                Some(&bi_shared),
+                                                Some(&progress_cb),
+                                            ) {
                                                 total_scanned += summary.scanned;
                                                 total_extracted += summary.extracted;
                                             }
                                         }
                                         Ok((conn.stats(), total_scanned, total_extracted))
                                     }
-                                    None => Err(format!("failed to open index db: {}", path.display())),
+                                    None => {
+                                        Err(format!("failed to open index db: {}", path.display()))
+                                    }
                                 };
                                 let _ = reply.send_blocking(res);
+                            }
+                            WriterCmd::ApplyWatcherBatch(batch) => {
+                                if stop_flag.load(Ordering::Relaxed) {
+                                    continue;
+                                }
+                                if db.is_none() {
+                                    db = IndexDb::open(&path).ok();
+                                }
+                                if let Some(conn) = db.as_mut()
+                                    && let Ok((upserted, removed)) = conn.apply_watcher_batch(
+                                        &batch,
+                                        Some(&fi_shared),
+                                        Some(&bi_shared),
+                                    )
+                                    && (upserted > 0 || removed > 0)
+                                {
+                                    let _ = ev_tx.try_send(DbEvent::IndexUpdated {
+                                        stats: conn.stats(),
+                                        trigger_refresh: true,
+                                    });
+                                }
                             }
                             WriterCmd::RemoveRoot { root, reply } => {
                                 if db.is_none() {
                                     db = IndexDb::open(&path).ok();
                                 }
+                                let root_key = normalize_path_key(&root);
                                 let stats = db
                                     .as_mut()
                                     .map(|conn| {
                                         let _ = conn.remove_root(&root);
+                                        update_file_index(&fi_shared, |idx| {
+                                            idx.remove_root_key(&root_key);
+                                        });
+                                        update_bigram_index(&bi_shared, |idx| {
+                                            idx.remove_root_key(&root_key);
+                                        });
                                         conn.stats()
                                     })
                                     .unwrap_or_default();
@@ -1305,8 +2030,14 @@ impl DbService {
                                     db = IndexDb::open(&path).ok();
                                 }
                                 let res = match db.as_mut() {
-                                    Some(conn) => conn.clear_all().map(|()| conn.stats()),
-                                    None => Err(format!("failed to open index db: {}", path.display())),
+                                    Some(conn) => conn.clear_all().map(|()| {
+                                        update_file_index(&fi_shared, FileIndex::clear);
+                                        update_bigram_index(&bi_shared, BigramIndex::clear);
+                                        conn.stats()
+                                    }),
+                                    None => {
+                                        Err(format!("failed to open index db: {}", path.display()))
+                                    }
                                 };
                                 let _ = reply.send_blocking(res);
                             }
@@ -1316,10 +2047,14 @@ impl DbService {
                 });
         }
 
-        // 2. Resident Search Reader Thread (`PRAGMA query_only = ON`, hot page cache)
+        // 2. Resident Search Reader Thread (ZERO WalkBuilder disk scan! Lock-free SoA + Bigram + SQLite)
         {
             let path = db_path.clone();
             let latch = Arc::clone(&init_latch);
+            let fi_ready = Arc::clone(&file_index_ready);
+            let fi_shared = Arc::clone(&shared_file_index);
+            let bi_shared = Arc::clone(&shared_bigram_index);
+
             let _ = std::thread::Builder::new()
                 .name("db-search-reader".into())
                 .spawn(move || {
@@ -1329,7 +2064,6 @@ impl DbService {
                             SearchCmd::HybridSearch {
                                 roots,
                                 query,
-                                respect_gitignore,
                                 cancel,
                                 max_results,
                                 reply,
@@ -1338,14 +2072,20 @@ impl DbService {
                                     continue;
                                 }
 
+                                // Ensure initial FileIndex snapshot from SQLite has loaded
+                                let _ = fi_ready.wait();
+                                if cancel.load(Ordering::Relaxed) {
+                                    continue;
+                                }
+
+                                // Stage 1 (B1): Ultra-fast lock-free in-memory SoA filename search (< 2ms / 100k)
                                 let filename_hits = if query.scope != SearchScope::Content {
-                                    scan_filenames_parallel(
-                                        &roots,
-                                        &query,
-                                        respect_gitignore,
-                                        &cancel,
-                                        max_results,
-                                    )
+                                    let fi_snap = {
+                                        let guard =
+                                            fi_shared.read().unwrap_or_else(|e| e.into_inner());
+                                        Arc::clone(&*guard)
+                                    };
+                                    fi_snap.search(&roots, &query, &cancel, max_results)
                                 } else {
                                     Vec::new()
                                 };
@@ -1374,10 +2114,24 @@ impl DbService {
                                     continue;
                                 }
 
+                                // Stage 2 (B3 + FTS5 v2): Lock-free BigramIndex RoaringBitmap + SQLite PK/FTS5
+                                let bi_snap = {
+                                    let guard =
+                                        bi_shared.read().unwrap_or_else(|e| e.into_inner());
+                                    guard.as_ref().map(Arc::clone)
+                                };
+
                                 let content_hits = db_opt
                                     .as_ref()
                                     .and_then(|db| {
-                                        db.search_content(&roots, &query, &cancel, max_results).ok()
+                                        db.search_content_with_bigram(
+                                            &roots,
+                                            &query,
+                                            bi_snap.as_deref(),
+                                            &cancel,
+                                            max_results,
+                                        )
+                                        .ok()
                                     })
                                     .unwrap_or_default();
 
@@ -1395,7 +2149,7 @@ impl DbService {
                 });
         }
 
-        // 3. Resident Preview & Stats Reader Thread (`PRAGMA query_only = ON`, never blocked by search/writes)
+        // 3. Resident Preview & Stats Reader Thread (`PRAGMA query_only = ON`)
         {
             let path = db_path;
             let latch = Arc::clone(&init_latch);
@@ -1442,10 +2196,33 @@ impl DbService {
                 });
         }
 
+        // 4. Realtime Filesystem Watcher (B2: `notify` / `ReadDirectoryChangesW`)
+        let writer_for_watcher = writer_tx.clone();
+        let watcher = FolderWatcher::spawn(watch_debounce, move |batch| {
+            let _ = writer_for_watcher.send_blocking(WriterCmd::ApplyWatcherBatch(batch));
+        });
+
         Self {
             writer_tx,
             search_tx,
             preview_tx,
+            events_rx,
+            shutdown_flag,
+            watcher: Arc::new(Mutex::new(Some(watcher))),
+        }
+    }
+
+    /// Returns a receiver for asynchronous index update notifications (watcher & progressive sync).
+    pub fn events_receiver(&self) -> async_channel::Receiver<DbEvent> {
+        self.events_rx.clone()
+    }
+
+    /// Reconfigures the realtime OS watcher whenever enabled folders or `.gitignore` setting change.
+    pub fn configure_watcher(&self, roots: Vec<PathBuf>, respect_gitignore: bool) {
+        if let Ok(guard) = self.watcher.lock()
+            && let Some(ref w) = *guard
+        {
+            w.reconfigure(roots, respect_gitignore);
         }
     }
 
@@ -1479,7 +2256,6 @@ impl DbService {
         &self,
         roots: Vec<PathBuf>,
         query: SearchQuery,
-        respect_gitignore: bool,
         cancel: Arc<AtomicBool>,
         max_results: usize,
     ) -> async_channel::Receiver<SearchBatch> {
@@ -1487,7 +2263,6 @@ impl DbService {
         let _ = self.search_tx.send_blocking(SearchCmd::HybridSearch {
             roots,
             query: Box::new(query),
-            respect_gitignore,
             cancel,
             max_results,
             reply: tx,
@@ -1527,7 +2302,14 @@ impl DbService {
         rx
     }
 
+    /// Cleanly stops the realtime watcher and all resident worker threads (zero leaked threads).
     pub fn shutdown(&self) {
+        self.shutdown_flag.store(true, Ordering::Relaxed);
+        if let Ok(mut guard) = self.watcher.lock()
+            && let Some(mut w) = guard.take()
+        {
+            w.shutdown();
+        }
         let _ = self.writer_tx.send_blocking(WriterCmd::Shutdown);
         let _ = self.search_tx.send_blocking(SearchCmd::Shutdown);
         let _ = self.preview_tx.send_blocking(PreviewCmd::Shutdown);
@@ -1542,6 +2324,7 @@ mod tests {
         DateFilter, FILE_ATTRIBUTE_OFFLINE, FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS,
         FILE_ATTRIBUTE_RECALL_ON_OPEN, SearchScope, SizeFilter, is_cloud_only_attributes,
     };
+    use std::time::Instant;
 
     #[test]
     fn incremental_sync_and_japanese_fts5_trigram_and_short_queries() {
@@ -1563,20 +2346,17 @@ mod tests {
         let cancel = Arc::new(AtomicBool::new(false));
         let mut db = IndexDb::open(&db_path).unwrap();
 
-        // First sync extracts both files
         let s1 = db.sync_folder(work.path(), true, &cancel).unwrap();
         assert_eq!(s1.scanned, 2);
         assert_eq!(s1.extracted, 2);
         assert_eq!(s1.skipped, 0);
         assert_eq!(db.stats().indexed_docs, 2);
 
-        // Second sync without changes skips all files (mtime + size unchanged)
         let s2 = db.sync_folder(work.path(), true, &cancel).unwrap();
         assert_eq!(s2.scanned, 2);
         assert_eq!(s2.extracted, 0);
         assert_eq!(s2.skipped, 2);
 
-        // Read-only connection (`PRAGMA query_only = ON`) can run FTS5 + bm25 + snippet
         let ro_db = IndexDb::open_readonly(&db_path).unwrap();
         let q_trigram = parse_query(
             "ノイズ対策",
@@ -1597,7 +2377,6 @@ mod tests {
         assert!(!hits[0].size_display.is_empty());
         assert!(!hits[0].mtime_display.is_empty());
 
-        // Short 2-char Japanese query ("電源") via SQL LIKE fallback
         let q_short = parse_query(
             "電源",
             false,
@@ -1614,7 +2393,6 @@ mod tests {
         assert_eq!(hits_short.len(), 1);
         assert_eq!(hits_short[0].filename, "spec_jp.md");
 
-        // Exclusion term (-ノイズ) filters out spec_jp.md
         let q_excl = parse_query(
             "電源 -ノイズ",
             false,
@@ -1630,7 +2408,6 @@ mod tests {
             .unwrap();
         assert!(hits_excl.is_empty());
 
-        // Update file content -> trigger updates external-content FTS5 via rowid cleanly
         std::fs::write(
             work.path().join("spec_jp.md"),
             "電源回路の改訂版ガイド\n高速アルゴリズムと放熱設計の解説。",
@@ -1660,7 +2437,6 @@ mod tests {
         assert_eq!(hits_new.len(), 1);
         assert_eq!(hits_new[0].filename, "spec_jp.md");
 
-        // Delete a file and resync -> pruned cleanly from files, doc_content, and doc_fts
         std::fs::remove_file(work.path().join("engine.rs")).unwrap();
         let s3 = db.sync_folder(work.path(), true, &cancel).unwrap();
         assert_eq!(s3.removed, 1);
@@ -1682,7 +2458,6 @@ mod tests {
             .unwrap();
         assert!(hits_deleted.is_empty());
 
-        // Clear all resets everything cleanly
         db.clear_all().unwrap();
         assert_eq!(db.stats().total_files, 0);
         assert_eq!(db.stats().indexed_docs, 0);
@@ -1698,7 +2473,6 @@ mod tests {
         let file_path = work.path().join("manual.md");
         let file_key = normalize_path_key(&file_path);
 
-        // Manually create a v1 database (user_version = 0, standalone doc_fts, no has_content)
         {
             let conn = Connection::open(&db_path).unwrap();
             conn.execute_batch(
@@ -1746,7 +2520,6 @@ mod tests {
             .unwrap();
         }
 
-        // Opening via IndexDb::open automatically migrates to v2 without losing indexed data
         let db = IndexDb::open(&db_path).unwrap();
         let ver: i64 = db
             .conn
@@ -1782,7 +2555,6 @@ mod tests {
         let db_dir = tempfile::tempdir().unwrap();
         let db_path = db_dir.path().join("filter_test.db");
 
-        // Create 15 matching files in root_a and 1 matching .rs file in root_b
         for i in 0..15 {
             std::fs::write(
                 root_a.path().join(format!("note_{i:02}.txt")),
@@ -1801,7 +2573,6 @@ mod tests {
         db.sync_folder(root_a.path(), true, &cancel).unwrap();
         db.sync_folder(root_b.path(), true, &cancel).unwrap();
 
-        // Even with max_results = 2, filtering to root_b + FileKind::Code must find target.rs!
         let q = parse_query(
             "共通キーワード",
             false,
@@ -1821,7 +2592,7 @@ mod tests {
 
     #[test]
     fn cloud_only_windows_attribute_flags_detected() {
-        assert!(!is_cloud_only_attributes(0x0000_0020)); // FILE_ATTRIBUTE_ARCHIVE
+        assert!(!is_cloud_only_attributes(0x0000_0020));
         assert!(is_cloud_only_attributes(FILE_ATTRIBUTE_OFFLINE));
         assert!(is_cloud_only_attributes(FILE_ATTRIBUTE_RECALL_ON_OPEN));
         assert!(is_cloud_only_attributes(
@@ -1840,7 +2611,7 @@ mod tests {
 
         std::fs::write(
             work.path().join("guide.txt"),
-            "常駐ワーカーテストの本文データです。",
+            "常駐ワーカーテストの本文データです。電源 ノイズ対策の確認。",
         )
         .unwrap();
 
@@ -1855,8 +2626,31 @@ mod tests {
         assert_eq!(extracted, 1);
         assert_eq!(stats.indexed_docs, 1);
 
-        let q = parse_query(
-            "常駐ワーカー",
+        // Filename search (purely from in-memory FileIndex, zero WalkBuilder!)
+        let q_fn = parse_query(
+            "guide",
+            false,
+            SearchScope::Filename,
+            FileKind::All,
+            DateFilter::Any,
+            SizeFilter::Any,
+            "",
+        )
+        .unwrap();
+        let rx_fn =
+            service.start_hybrid_search(vec![work.path().to_path_buf()], q_fn, Arc::clone(&cancel), 20);
+        let mut fn_hits = Vec::new();
+        while let Ok(batch) = rx_fn.recv_blocking() {
+            if let SearchBatch::Final(hits) = batch {
+                fn_hits = hits;
+            }
+        }
+        assert_eq!(fn_hits.len(), 1);
+        assert_eq!(fn_hits[0].filename, "guide.txt");
+
+        // Mixed 2-char + 5-char Japanese content search via BigramIndex + Stage 2
+        let q_mix = parse_query(
+            "電源 ノイズ対策",
             false,
             SearchScope::Content,
             FileKind::All,
@@ -1867,8 +2661,7 @@ mod tests {
         .unwrap();
         let rx = service.start_hybrid_search(
             vec![work.path().to_path_buf()],
-            q,
-            true,
+            q_mix,
             Arc::clone(&cancel),
             20,
         );
@@ -1894,7 +2687,6 @@ mod tests {
         let db_dir = tempfile::tempdir().unwrap();
         let db_path = db_dir.path().join("chunked.db");
 
-        // Create 230 files (> SYNC_BATCH_SIZE = 200) to exercise multi-batch commits
         for i in 0..230 {
             let body = if i == 225 {
                 "最終バッチの特殊トークン: BATCH_TAIL_MARKER"
@@ -1928,7 +2720,6 @@ mod tests {
         assert_eq!(hits.len(), 1);
         assert_eq!(hits[0].filename, "doc_225.txt");
 
-        // Verify corrupt/incompatible legacy schema recovers cleanly instead of failing
         let broken_path = db_dir.path().join("broken.db");
         {
             let conn = Connection::open(&broken_path).unwrap();
@@ -1937,5 +2728,390 @@ mod tests {
         }
         let recovered = IndexDb::open(&broken_path).unwrap();
         assert_eq!(recovered.stats().total_files, 0);
+    }
+
+    #[test]
+    fn in_memory_and_sqlite_sync_consistency_across_add_update_delete_and_mixed_queries() {
+        let work = tempfile::tempdir().unwrap();
+        let db_dir = tempfile::tempdir().unwrap();
+        let db_path = db_dir.path().join("consistency.db");
+
+        std::fs::write(work.path().join(".gitignore"), "ignored_sub/\n*.tmp\n").unwrap();
+        std::fs::create_dir_all(work.path().join(".git")).unwrap();
+        std::fs::create_dir_all(work.path().join("ignored_sub")).unwrap();
+        std::fs::write(work.path().join("ignored_sub/skip.md"), "電源 秘密").unwrap();
+        std::fs::write(work.path().join("draft.tmp"), "電源 一時").unwrap();
+        std::fs::write(
+            work.path().join("power_spec.md"),
+            "[P.1]\n電源回路の設計基準とノイズ対策マニュアル",
+        )
+        .unwrap();
+        std::fs::write(
+            work.path().join("thermal.txt"),
+            "熱設計ガイド 放熱フィンと筐体温度解析",
+        )
+        .unwrap();
+
+        let service = DbService::spawn(db_path.clone());
+        let cancel = Arc::new(AtomicBool::new(false));
+
+        let (stats, scanned, extracted) = service
+            .start_sync_folders(vec![work.path().to_path_buf()], true, Arc::clone(&cancel))
+            .recv_blocking()
+            .unwrap()
+            .unwrap();
+        // .gitignore + power_spec.md + thermal.txt (ignored_sub and .tmp excluded)
+        assert_eq!(scanned, 3);
+        assert_eq!(extracted, 2);
+        assert_eq!(stats.total_files, 3);
+
+        let run_search = |raw: &str, scope: SearchScope, kind: FileKind| -> Vec<SearchHit> {
+            let q = parse_query(
+                raw,
+                false,
+                scope,
+                kind,
+                DateFilter::Any,
+                SizeFilter::Any,
+                "",
+            )
+            .unwrap();
+            let rx = service.start_hybrid_search(
+                vec![work.path().to_path_buf()],
+                q,
+                Arc::clone(&cancel),
+                50,
+            );
+            let mut out = Vec::new();
+            while let Ok(b) = rx.recv_blocking() {
+                if let SearchBatch::Final(h) = b {
+                    out = h;
+                }
+            }
+            out
+        };
+
+        // 1-char Japanese ("熱")
+        let h1 = run_search("熱", SearchScope::Content, FileKind::All);
+        assert_eq!(h1.len(), 1);
+        assert_eq!(h1[0].filename, "thermal.txt");
+
+        // Mixed 2-char + 5-char ("電源 ノイズ対策") with [P.1] section snippet
+        let h2 = run_search("電源 ノイズ対策", SearchScope::Content, FileKind::Text);
+        assert_eq!(h2.len(), 1);
+        assert_eq!(h2[0].filename, "power_spec.md");
+        assert!(h2[0].snippet.as_deref().unwrap_or("").starts_with("[P.1]"));
+
+        // Modify power_spec.md (remove ノイズ対策, add 図面) and resync
+        std::fs::write(
+            work.path().join("power_spec.md"),
+            "電源回路の図面Rev4更新メモ",
+        )
+        .unwrap();
+        let _ = service
+            .start_sync_folders(vec![work.path().to_path_buf()], true, Arc::clone(&cancel))
+            .recv_blocking()
+            .unwrap()
+            .unwrap();
+        assert!(run_search("電源 ノイズ対策", SearchScope::Content, FileKind::All).is_empty());
+        assert_eq!(
+            run_search("電源 図面", SearchScope::Content, FileKind::All).len(),
+            1
+        );
+
+        // Delete thermal.txt and resync
+        std::fs::remove_file(work.path().join("thermal.txt")).unwrap();
+        let _ = service
+            .start_sync_folders(vec![work.path().to_path_buf()], true, Arc::clone(&cancel))
+            .recv_blocking()
+            .unwrap()
+            .unwrap();
+        assert!(run_search("熱", SearchScope::Content, FileKind::All).is_empty());
+        assert!(run_search("thermal", SearchScope::Filename, FileKind::All).is_empty());
+
+        // Remove root -> both FileIndex and BigramIndex cleared
+        let _ = service
+            .remove_root(work.path().to_path_buf())
+            .recv_blocking()
+            .unwrap();
+        assert!(run_search("power", SearchScope::Filename, FileKind::All).is_empty());
+        assert!(run_search("図面", SearchScope::Content, FileKind::All).is_empty());
+
+        service.shutdown();
+
+        // Cold restart loads persisted DB state cleanly
+        let service2 = DbService::spawn(db_path);
+        let stats2 = service2.fetch_stats().recv_blocking().unwrap();
+        assert_eq!(stats2.total_files, 0);
+        service2.shutdown();
+    }
+
+    #[test]
+    fn realtime_notify_watcher_integration_create_modify_delete() {
+        let work = tempfile::tempdir().unwrap();
+        let db_dir = tempfile::tempdir().unwrap();
+        let db_path = db_dir.path().join("watcher_integration.db");
+
+        std::fs::write(work.path().join("initial.md"), "初期ドキュメント").unwrap();
+
+        let service = DbService::spawn_with_debounce(db_path, Duration::from_millis(120));
+        let events_rx = service.events_receiver();
+        let cancel = Arc::new(AtomicBool::new(false));
+
+        // Initial sync + enable realtime watcher
+        let _ = service
+            .start_sync_folders(vec![work.path().to_path_buf()], true, Arc::clone(&cancel))
+            .recv_blocking()
+            .unwrap()
+            .unwrap();
+        service.configure_watcher(vec![work.path().to_path_buf()], true);
+        // Drain initial sync notifications and let OS watcher settle
+        while events_rx.try_recv().is_ok() {}
+        std::thread::sleep(Duration::from_millis(150));
+
+        let search_now = |raw: &str, scope: SearchScope| -> Vec<SearchHit> {
+            let q = parse_query(
+                raw,
+                false,
+                scope,
+                FileKind::All,
+                DateFilter::Any,
+                SizeFilter::Any,
+                "",
+            )
+            .unwrap();
+            let rx = service.start_hybrid_search(
+                vec![work.path().to_path_buf()],
+                q,
+                Arc::clone(&cancel),
+                20,
+            );
+            let mut out = Vec::new();
+            while let Ok(b) = rx.recv_blocking() {
+                if let SearchBatch::Final(h) = b {
+                    out = h;
+                }
+            }
+            out
+        };
+
+        let wait_for_event = || {
+            let deadline = Instant::now() + Duration::from_secs(4);
+            while Instant::now() < deadline {
+                if events_rx.try_recv().is_ok() {
+                    return true;
+                }
+                std::thread::sleep(Duration::from_millis(40));
+            }
+            false
+        };
+
+        // 1. CREATE file -> automatic filename + 2-char Japanese content hit with ZERO manual rescan!
+        let live_path = work.path().join("realtime_power.md");
+        std::fs::write(&live_path, "リアルタイム自動追従: 電源 設計ノート").unwrap();
+        assert!(wait_for_event(), "watcher did not emit event on file create");
+
+        let created_fn = search_now("realtime_power", SearchScope::Filename);
+        assert_eq!(created_fn.len(), 1);
+        let created_body = search_now("電源", SearchScope::Content);
+        assert_eq!(created_body.len(), 1);
+        assert_eq!(created_body[0].filename, "realtime_power.md");
+
+        // 2. MODIFY file -> old content removed, new 2-char content ("図面") immediately searchable
+        std::thread::sleep(Duration::from_millis(80));
+        std::fs::write(&live_path, "改訂後コンテンツ: 図面 チェック完了です").unwrap();
+        assert!(wait_for_event(), "watcher did not emit event on file modify");
+
+        assert!(search_now("電源", SearchScope::Content).is_empty());
+        let mod_body = search_now("図面", SearchScope::Content);
+        assert_eq!(mod_body.len(), 1);
+
+        // 3. DELETE file -> automatically evicted from both FileIndex and BigramIndex
+        std::thread::sleep(Duration::from_millis(80));
+        std::fs::remove_file(&live_path).unwrap();
+        assert!(wait_for_event(), "watcher did not emit event on file delete");
+
+        assert!(search_now("realtime_power", SearchScope::Filename).is_empty());
+        assert!(search_now("図面", SearchScope::Content).is_empty());
+
+        service.shutdown();
+    }
+
+    #[test]
+    fn benchmark_10k_japanese_docs_end_to_end_2char_and_not_under_5ms() {
+        const N: usize = 10_000;
+        let db_dir = tempfile::tempdir().unwrap();
+        let db_path = db_dir.path().join("bench_10k.db");
+        let root = PathBuf::from(r"C:\BenchCorpDocs");
+        let root_key = normalize_path_key(&root);
+
+        let mut db = IndexDb::open(&db_path).unwrap();
+        let topics = [
+            "機械加工公差と表面粗さ仕様書 アルミニウム筐体設計チェックリスト 製造工程表",
+            "ファームウェア通信プロトコル CANバス フレーム定義と再送制御シーケンス仕様",
+            "品質保証工程監査レポート 検査治具キャリブレーション履歴とトレーサビリティ記録",
+            "生産計画とサプライチェーン在庫管理 部品調達リードタイム表および調達ガイド",
+            "顧客サポートFAQ ソフトウェア更新手順とログ収集方法 運用保守マニュアル",
+            "光学センサ校正データ 測定環境温度湿度ログ解析結果と校正証明書一覧",
+        ];
+
+        // Bulk-populate 10,000 Japanese documents directly into SQLite v2
+        let tx = db.conn.transaction().unwrap();
+        {
+            let mut ins_file = tx
+                .prepare(
+                    "INSERT INTO files (root, path, display_path, rel_path, filename, ext, kind, size, mtime_secs, is_scanned_pdf, has_content, indexed_at)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, 0, 1, 1750000000)",
+                )
+                .unwrap();
+            let mut ins_content = tx
+                .prepare("INSERT INTO doc_content (path, filename, content) VALUES (?1, ?2, ?3)")
+                .unwrap();
+
+            for i in 1..=N {
+                let is_pdf = i % 5 == 0;
+                let ext = if is_pdf { "pdf" } else { "md" };
+                let kind = if is_pdf { "pdf" } else { "text" };
+                let fname = format!("doc_{i:05}.{ext}");
+                let rel = format!("dept_{:02}/{fname}", i % 40);
+                let display = format!(r"C:\BenchCorpDocs\dept_{:02}\{fname}", i % 40);
+                let path_key = normalize_path_key(Path::new(&display));
+
+                let mut body = format!(
+                    "[P.1]\n文書番号 DOC-{i:05}\n{}\n",
+                    topics[i % topics.len()]
+                );
+                if i % 200 == 0 {
+                    // 50 docs contain 電源 + 回路
+                    body.push_str("第2章 電源回路のDC-DCコンバータ設計基準およびリップル評価。\n");
+                    if i % 400 == 0 {
+                        // 25 of them also contain 旧版
+                        body.push_str("注記: 旧版ドラフト資料のため参考扱い。\n");
+                    }
+                }
+                if i % 250 == 0 {
+                    // 40 docs contain 図面 + ノイズ対策
+                    body.push_str("図面改訂履歴とEMCノイズ対策フィルタ定数一覧。\n");
+                }
+
+                ins_file
+                    .execute(params![
+                        root_key,
+                        path_key,
+                        display,
+                        rel,
+                        fname,
+                        ext,
+                        kind,
+                        body.len() as i64,
+                        1_750_000_000i64 + i as i64,
+                    ])
+                    .unwrap();
+                ins_content.execute(params![path_key, fname, body]).unwrap();
+            }
+        }
+        tx.commit().unwrap();
+
+        let ro_db = IndexDb::open_readonly(&db_path).unwrap();
+        let cancel = Arc::new(AtomicBool::new(false));
+        let t_load = Instant::now();
+        let bigram = ro_db.load_bigram_index(&cancel).unwrap();
+        let load_ms = t_load.elapsed().as_secs_f64() * 1000.0;
+        let mem_mb = bigram.estimated_memory_bytes() as f64 / (1024.0 * 1024.0);
+        assert_eq!(bigram.doc_count(), N);
+        eprintln!("[BENCH B3] 10k docs SQLite->BigramIndex load = {load_ms:.1} ms, est memory = {mem_mb:.2} MB");
+
+        // 1. 2-char Japanese query ("電源")
+        let q_dengen = parse_query(
+            "電源",
+            false,
+            SearchScope::Content,
+            FileKind::All,
+            DateFilter::Any,
+            SizeFilter::Any,
+            "",
+        )
+        .unwrap();
+        let _ = ro_db
+            .search_content_with_bigram(std::slice::from_ref(&root), &q_dengen, Some(&bigram), &cancel, 400)
+            .unwrap();
+        let runs = 10;
+        let t0 = Instant::now();
+        let mut hits_dengen = Vec::new();
+        for _ in 0..runs {
+            hits_dengen = ro_db
+                .search_content_with_bigram(std::slice::from_ref(&root), &q_dengen, Some(&bigram), &cancel, 400)
+                .unwrap();
+        }
+        let ms_dengen = t0.elapsed().as_secs_f64() * 1000.0 / runs as f64;
+        assert_eq!(hits_dengen.len(), 50);
+
+        // 2. Multi-term 2-char AND + NOT query ("電源 回路 -旧版")
+        let q_and_not = parse_query(
+            "電源 回路 -旧版",
+            false,
+            SearchScope::Content,
+            FileKind::All,
+            DateFilter::Any,
+            SizeFilter::Any,
+            "",
+        )
+        .unwrap();
+        let _ = ro_db
+            .search_content_with_bigram(std::slice::from_ref(&root), &q_and_not, Some(&bigram), &cancel, 400)
+            .unwrap();
+        let t1 = Instant::now();
+        let mut hits_and_not = Vec::new();
+        for _ in 0..runs {
+            hits_and_not = ro_db
+                .search_content_with_bigram(std::slice::from_ref(&root), &q_and_not, Some(&bigram), &cancel, 400)
+                .unwrap();
+        }
+        let ms_and_not = t1.elapsed().as_secs_f64() * 1000.0 / runs as f64;
+        assert_eq!(hits_and_not.len(), 25);
+
+        // 3. Mixed 2-char + 5-char query ("図面 ノイズ対策")
+        let q_mixed = parse_query(
+            "図面 ノイズ対策",
+            false,
+            SearchScope::Content,
+            FileKind::All,
+            DateFilter::Any,
+            SizeFilter::Any,
+            "",
+        )
+        .unwrap();
+        let _ = ro_db
+            .search_content_with_bigram(std::slice::from_ref(&root), &q_mixed, Some(&bigram), &cancel, 400)
+            .unwrap();
+        let t2 = Instant::now();
+        let mut hits_mixed = Vec::new();
+        for _ in 0..runs {
+            hits_mixed = ro_db
+                .search_content_with_bigram(std::slice::from_ref(&root), &q_mixed, Some(&bigram), &cancel, 400)
+                .unwrap();
+        }
+        let ms_mixed = t2.elapsed().as_secs_f64() * 1000.0 / runs as f64;
+        assert_eq!(hits_mixed.len(), 40);
+
+        eprintln!(
+            "[BENCH B3 E2E] 10k docs: '電源'={ms_dengen:.3} ms (50 hits), '電源 回路 -旧版'={ms_and_not:.3} ms (25 hits), '図面 ノイズ対策'={ms_mixed:.3} ms (40 hits)"
+        );
+
+        #[cfg(not(debug_assertions))]
+        {
+            assert!(
+                ms_dengen < 5.0,
+                "'電源' took {ms_dengen:.3} ms, expected < 5.0 ms"
+            );
+            assert!(
+                ms_and_not < 5.0,
+                "'電源 回路 -旧版' took {ms_and_not:.3} ms, expected < 5.0 ms"
+            );
+            assert!(
+                ms_mixed < 5.0,
+                "'図面 ノイズ対策' took {ms_mixed:.3} ms, expected < 5.0 ms"
+            );
+        }
     }
 }

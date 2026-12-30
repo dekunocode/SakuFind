@@ -132,6 +132,7 @@ impl DateFilter {
         }
     }
 
+    #[allow(dead_code)]
     pub fn matches(self, mtime_secs: i64, now_secs: i64) -> bool {
         self.cutoff_unix_secs(now_secs)
             .is_none_or(|cut| mtime_secs >= cut)
