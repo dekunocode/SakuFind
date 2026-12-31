@@ -40,6 +40,10 @@ English | [日本語](README.ja.md) | [简体中文](README.zh-CN.md)
   - Checks GitHub Releases once daily in the background (toggleable in Settings) and supports one-click SHA-256 verified self-update.
   - `--features offline` compiles out all networking/updater code for air-gapped environments.
 
+## What's New in v0.2.1
+
+- **Zero-Leftover Uninstall Preparation**: Added **Settings** → **Uninstall Preparation / Delete App Data**, Command Palette (`Ctrl+K`) action, and headless `--uninstall` / `--uninstall --yes` CLI to remove app data, temp files (`pdfium.dll`, sample workspace), SendTo shortcut, and updater leftovers before deleting `sakufind.exe`.
+
 ## What's New in v0.2.0
 
 - **Search Engine Overhaul**: In-memory SoA filename index (~0.3 ms / 15 MB at 100k files), `RoaringBitmap` 1–2 char Japanese/ASCII content inverted index (~0.4 ms at 10k docs), `notify` realtime file watcher, external-content FTS5 v2 with `bm25()`/`snippet()`, OneDrive cloud-file protection, and PDFium text-extraction fallback + PDF caching.

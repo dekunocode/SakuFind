@@ -39,6 +39,10 @@
 - **SHA-256 校验自动更新**:
   - 启动时每日后台检查一次 GitHub Releases（可在设置中关闭），支持 SHA-256 校验一键原地更新；`--features offline` 编译期彻底剔除所有网络与更新逻辑。
 
+## v0.2.1 更新亮点
+
+- **零残留卸载准备功能**: 新增「设置 → 卸载准备 / 删除应用数据」、命令面板（`Ctrl+K`）操作以及无界面 CLI（`--uninstall` / `--uninstall --yes`），可一键清除应用数据、临时文件（`pdfium.dll` 与示例工作区）、SendTo 快捷方式及更新残留，然后打开 exe 所在目录。
+
 ## v0.2.0 更新亮点
 
 - **检索引擎重构**: 内存 SoA 文件名索引（10 万条 **0.3ms** / 15MB）、`RoaringBitmap` 1–2 字短词正文倒排（1 万文档 **0.4ms**）、`notify` 实时增量监听、外部内容 FTS5 v2 + `bm25`/`snippet`、OneDrive 云文件保护、PDFium 文本回退与 PDF 缓存。
@@ -60,6 +64,25 @@ cargo build --release
 # 完全离线构建（无网络代码）
 cargo build --release --features offline --bin nandemo-kensaku-kun
 ```
+
+## 卸载
+
+SakuFind 以单文件 exe 分发，不写入 Windows 注册表。可通过以下任一方式零残留删除应用数据、临时文件及可选的 SendTo 快捷方式，然后删除 `sakufind.exe` 本体（不会触碰你的原始文件）：
+
+- **应用内删除（推荐）**: 打开 **设置** → **卸载准备 / 删除应用数据**（或按 `Ctrl+K` 执行卸载准备并退出）。清理完成后会自动打开 `sakufind.exe` 所在文件夹。
+- **通过 CLI 删除**: 无需启动 GUI 或 SQLite：
+  ```powershell
+  # 交互确认并在资源管理器中定位 exe
+  .\sakufind.exe --uninstall
+
+  # 非交互模式（跳过确认）
+  .\sakufind.exe --uninstall --yes
+  ```
+- **手动删除路径**:
+  - `%LOCALAPPDATA%\SakuFind\`（`index.db`、`settings.json` 等）
+  - `%TEMP%\SakuFind\`（解压的 `pdfium.dll`、示例工作区）
+  - `%APPDATA%\Microsoft\Windows\SendTo\SakuFind.lnk`（若已注册）
+  - exe 同目录下的 `sakufind.exe.old` / `sakufind.exe.part`（若存在）
 
 ## 开源协议
 
