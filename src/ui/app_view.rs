@@ -11,6 +11,7 @@ use gpui::{
 };
 
 use crate::app_meta::{APP_VERSION, COMPANY_NAME, IS_OFFLINE_BUILD, display_name};
+use crate::cleanup::{self, CleanupReport, CleanupSummary, CleanupTargets};
 use crate::core::index_db::{DbEvent, DbService, SearchBatch};
 use crate::core::pdf_render::{clear_pdf_bytes_cache, render_pdf_page_bgra};
 use crate::core::search::{SearchQuery, parse_query_with_options, sort_search_hits};
@@ -121,8 +122,17 @@ enum PaletteAction {
     ToggleSendTo,
     OpenSettings,
     ClearCache,
+    Uninstall,
     #[cfg(not(feature = "offline"))]
     CheckUpdate,
+}
+
+#[derive(Debug, Clone)]
+enum UninstallModalState {
+    Closed,
+    Confirm(CleanupSummary),
+    Running,
+    Done(CleanupReport),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -208,6 +218,9 @@ pub struct MainView {
 
     settings_open: bool,
     is_dialog_open: bool,
+    skip_save_on_exit: bool,
+    uninstall_summary: Option<CleanupSummary>,
+    uninstall_modal: UninstallModalState,
     sendto_registered: bool,
     toast: Option<Toast>,
     toast_seq: u64,
@@ -301,11 +314,10 @@ impl MainView {
                     this.open_selected_file(cx);
                 }
                 TextInputEvent::Escape => {
-                    if this.history_open || this.syntax_help_open {
-                        this.history_open = false;
-                        this.syntax_help_open = false;
-                        cx.notify();
-                    } else if !this.search_input.read(cx).text().is_empty() {
+                    if this.dismiss_top_overlay(window, cx) {
+                        return;
+                    }
+                    if !this.search_input.read(cx).text().is_empty() {
                         this.search_input
                             .update(cx, |inp, cx| inp.set_text_silent("", cx));
                         this.trigger_search(cx);
@@ -419,6 +431,9 @@ impl MainView {
             preset_input_open: false,
             settings_open: false,
             is_dialog_open: false,
+            skip_save_on_exit: false,
+            uninstall_summary: None,
+            uninstall_modal: UninstallModalState::Closed,
             sendto_registered: sendto::is_registered(),
             toast: None,
             toast_seq: 0,
@@ -513,6 +528,9 @@ impl MainView {
         self.preview_cancel.store(true, Ordering::Relaxed);
         self.pdf_render_cancel.store(true, Ordering::Relaxed);
         self.db_service.shutdown();
+        if self.skip_save_on_exit {
+            return;
+        }
         self.settings.window_width = width;
         self.settings.window_height = height;
         self.settings.window_maximized = maximized;
@@ -520,6 +538,9 @@ impl MainView {
     }
 
     fn persist_settings(&self) {
+        if self.skip_save_on_exit {
+            return;
+        }
         let _ = save_settings(&self.settings);
     }
 
@@ -558,15 +579,139 @@ impl MainView {
         self.is_dialog_open
             || self.palette.open
             || self.settings_open
+            || !matches!(self.uninstall_modal, UninstallModalState::Closed)
             || self.context_menu.is_some()
             || self.history_open
             || self.syntax_help_open
+    }
+
+    fn refresh_uninstall_summary(&mut self, cx: &mut Context<Self>) {
+        let (tx, rx) = async_channel::bounded(1);
+        let _ = std::thread::Builder::new()
+            .name("cleanup-inspect".into())
+            .spawn(move || {
+                let targets = CleanupTargets::detect_default();
+                let summary = cleanup::inspect_targets(&targets);
+                let _ = tx.send_blocking(summary);
+            });
+        cx.spawn(async move |this, cx| {
+            if let Ok(summary) = rx.recv().await {
+                let _ = this.update(cx, |view, cx| {
+                    view.uninstall_summary = Some(summary);
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
+    }
+
+    fn open_uninstall_confirm(&mut self, cx: &mut Context<Self>) {
+        if self.is_dialog_open || matches!(self.uninstall_modal, UninstallModalState::Running) {
+            return;
+        }
+        self.settings_open = false;
+        self.palette.open = false;
+        self.close_transient_popovers();
+        let targets = CleanupTargets::detect_default();
+        let summary = cleanup::inspect_targets(&targets);
+        self.uninstall_summary = Some(summary.clone());
+        self.uninstall_modal = UninstallModalState::Confirm(summary);
+        cx.notify();
+    }
+
+    fn execute_uninstall_cleanup(&mut self, cx: &mut Context<Self>) {
+        if !matches!(self.uninstall_modal, UninstallModalState::Confirm(_)) {
+            return;
+        }
+        self.skip_save_on_exit = true;
+        self.uninstall_modal = UninstallModalState::Running;
+        self.search_cancel.store(true, Ordering::Relaxed);
+        self.index_cancel.store(true, Ordering::Relaxed);
+        self.preview_cancel.store(true, Ordering::Relaxed);
+        self.pdf_render_cancel.store(true, Ordering::Relaxed);
+        clear_pdf_bytes_cache();
+        cx.notify();
+
+        let db_service = self.db_service.clone();
+        let (tx, rx) = async_channel::bounded(1);
+        let _ = std::thread::Builder::new()
+            .name("app-uninstall-cleanup".into())
+            .spawn(move || {
+                db_service.shutdown_and_wait();
+                let targets = CleanupTargets::detect_default();
+                let report = cleanup::execute_cleanup(&targets);
+                let _ = tx.send_blocking(report);
+            });
+
+        cx.spawn(async move |this, cx| {
+            let report = rx.recv().await.unwrap_or_default();
+            let _ = this.update(cx, |view, cx| {
+                view.sendto_registered = false;
+                view.uninstall_summary = Some(CleanupSummary::default());
+                view.uninstall_modal = UninstallModalState::Done(report);
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn finish_uninstall_exit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.skip_save_on_exit = true;
+        if let Ok(exe) = std::env::current_exe() {
+            let _ = win32::reveal_in_explorer(&exe);
+        }
+        window.remove_window();
+        cx.quit();
     }
 
     fn close_transient_popovers(&mut self) {
         self.context_menu = None;
         self.history_open = false;
         self.syntax_help_open = false;
+    }
+
+    fn dismiss_top_overlay(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        if matches!(self.uninstall_modal, UninstallModalState::Running) {
+            return true;
+        }
+        if matches!(self.uninstall_modal, UninstallModalState::Done(_)) {
+            self.finish_uninstall_exit(window, cx);
+            return true;
+        }
+        if matches!(self.uninstall_modal, UninstallModalState::Confirm(_)) {
+            self.uninstall_modal = UninstallModalState::Closed;
+            cx.notify();
+            return true;
+        }
+        if self.context_menu.take().is_some() {
+            cx.notify();
+            return true;
+        }
+        if self.history_open {
+            self.history_open = false;
+            cx.notify();
+            return true;
+        }
+        if self.syntax_help_open {
+            self.syntax_help_open = false;
+            cx.notify();
+            return true;
+        }
+        if self.preset_input_open {
+            self.preset_input_open = false;
+            cx.notify();
+            return true;
+        }
+        if self.palette.open {
+            self.close_palette(window, cx);
+            return true;
+        }
+        if self.settings_open {
+            self.settings_open = false;
+            cx.notify();
+            return true;
+        }
+        false
     }
 
     fn cancel_index_sync(&mut self, cx: &mut Context<Self>) {
@@ -1690,6 +1835,14 @@ impl MainView {
                 keywords: "clear cache reset sqlite キャッシュ 削除 クリア".into(),
                 enabled: true,
             },
+            PaletteItem {
+                action: PaletteAction::Uninstall,
+                title: loc.t("palette.cmd.uninstall").into(),
+                subtitle: None,
+                shortcut: None,
+                keywords: "uninstall cleanup delete remove reset アンインストール 削除 初期化 掃除".into(),
+                enabled: true,
+            },
             #[cfg(not(feature = "offline"))]
             PaletteItem {
                 action: PaletteAction::CheckUpdate,
@@ -1900,12 +2053,15 @@ impl MainView {
             PaletteAction::OpenSettings => {
                 self.sendto_registered = sendto::is_registered();
                 self.settings_open = true;
+                self.refresh_uninstall_summary(cx);
                 cx.notify();
             }
             PaletteAction::ClearCache => self.clear_cache(cx),
+            PaletteAction::Uninstall => self.open_uninstall_confirm(cx),
             #[cfg(not(feature = "offline"))]
             PaletteAction::CheckUpdate => {
                 self.settings_open = true;
+                self.refresh_uninstall_summary(cx);
                 self.start_update_check(true, cx);
             }
         }
@@ -2124,6 +2280,9 @@ impl MainView {
                                 this.palette.open = false;
                                 this.close_transient_popovers();
                                 this.settings_open = !this.settings_open;
+                                if this.settings_open {
+                                    this.refresh_uninstall_summary(cx);
+                                }
                                 cx.notify();
                             }
                         }),
@@ -3586,10 +3745,13 @@ impl MainView {
                         // Body
                         .child(
                             div()
-                                .p(px(14.0))
+                                .id("settings-modal-body")
+                                .max_h(px(580.0))
+                                .overflow_y_scroll()
+                                .p(px(12.0))
                                 .flex()
                                 .flex_col()
-                                .gap(px(12.0))
+                                .gap(px(9.0))
                                 // Theme & Language row
                                 .child(
                                     div()
@@ -3656,14 +3818,14 @@ impl MainView {
                                 // SendTo section
                                 .child(
                                     div()
-                                        .p(px(10.0))
+                                        .p(px(8.0))
                                         .rounded(px(7.0))
                                         .bg(t.panel_bg)
                                         .border_1()
                                         .border_color(t.border)
                                         .flex()
                                         .flex_col()
-                                        .gap(px(6.0))
+                                        .gap(px(5.0))
                                         .child(section_title(loc.t("sendto.section_title"), t))
                                         .child(
                                             div()
@@ -3717,14 +3879,14 @@ impl MainView {
                                 // Cache section
                                 .child(
                                     div()
-                                        .p(px(10.0))
+                                        .p(px(8.0))
                                         .rounded(px(7.0))
                                         .bg(t.panel_bg)
                                         .border_1()
                                         .border_color(t.border)
                                         .flex()
                                         .flex_col()
-                                        .gap(px(6.0))
+                                        .gap(px(5.0))
                                         .child(section_title(loc.t("settings.cache_section"), t))
                                         .child(
                                             div()
@@ -3747,6 +3909,58 @@ impl MainView {
                                         )),
                                 )
                                 .children(self.render_update_settings_section(cx))
+                                // Uninstall preparation / full app data cleanup section
+                                .child({
+                                    let size_text = self
+                                        .uninstall_summary
+                                        .as_ref()
+                                        .map(|s| format_size(s.total_bytes))
+                                        .unwrap_or_else(|| "…".to_string());
+                                    div()
+                                        .p(px(8.0))
+                                        .rounded(px(7.0))
+                                        .bg(t.panel_bg)
+                                        .border_1()
+                                        .border_color(t.border)
+                                        .flex()
+                                        .flex_col()
+                                        .gap(px(5.0))
+                                        .child(section_title(loc.t("uninstall.section_title"), t))
+                                        .child(
+                                            div()
+                                                .text_size(px(10.5))
+                                                .text_color(t.text_muted)
+                                                .child(loc.t("uninstall.section_desc")),
+                                        )
+                                        .child(
+                                            div()
+                                                .text_size(px(11.0))
+                                                .text_color(t.text_secondary)
+                                                .child(format!(
+                                                    "{}: {}",
+                                                    loc.t("uninstall.current_size"),
+                                                    size_text
+                                                )),
+                                        )
+                                        .child(
+                                            div()
+                                                .id("btn-settings-uninstall")
+                                                .px(px(10.0))
+                                                .py(px(5.0))
+                                                .rounded(px(5.0))
+                                                .cursor(CursorStyle::PointingHand)
+                                                .bg(t.danger_bg)
+                                                .border_1()
+                                                .border_color(t.danger)
+                                                .text_size(px(11.5))
+                                                .font_weight(gpui::FontWeight::SEMIBOLD)
+                                                .text_color(t.danger)
+                                                .on_click(cx.listener(|this, _, _, cx| {
+                                                    this.open_uninstall_confirm(cx);
+                                                }))
+                                                .child(loc.t("uninstall.btn_open")),
+                                        )
+                                })
                                 // Build metadata / Offline notice
                                 .child(
                                     div()
@@ -3766,6 +3980,295 @@ impl MainView {
                                         }),
                                 ),
                         ),
+                )
+                .into_any_element(),
+        )
+    }
+
+    fn render_uninstall_modal(&mut self, cx: &mut Context<Self>) -> Option<gpui::AnyElement> {
+        let state = match &self.uninstall_modal {
+            UninstallModalState::Closed => return None,
+            other => other.clone(),
+        };
+        let t = self.theme;
+        let loc = self.loc();
+        let backdrop: gpui::Hsla = if t.is_dark {
+            gpui::rgba(0x000000b0).into()
+        } else {
+            gpui::rgba(0x0f172aa8).into()
+        };
+
+        let header_title = match &state {
+            UninstallModalState::Done(_) => loc.t("uninstall.done_title"),
+            _ => loc.t("uninstall.modal_title"),
+        };
+
+        let body: gpui::AnyElement = match state {
+            UninstallModalState::Closed => unreachable!(),
+            UninstallModalState::Confirm(summary) => {
+                let mut target_rows: Vec<(String, String)> = Vec::new();
+                if summary.data_dir_exists {
+                    target_rows.push((
+                        loc.t("uninstall.target_data_dir").to_string(),
+                        format_size(summary.data_dir_bytes),
+                    ));
+                }
+                if summary.temp_dir_exists {
+                    target_rows.push((
+                        loc.t("uninstall.target_temp_dir").to_string(),
+                        format_size(summary.temp_dir_bytes),
+                    ));
+                }
+                if summary.sendto_exists {
+                    target_rows.push((
+                        loc.t("uninstall.target_sendto").to_string(),
+                        format_size(summary.sendto_bytes),
+                    ));
+                }
+                if !summary.updater_temp_files.is_empty() {
+                    target_rows.push((
+                        loc.t("uninstall.target_updater").to_string(),
+                        format_size(summary.updater_temp_bytes),
+                    ));
+                }
+
+                div()
+                    .p(px(14.0))
+                    .flex()
+                    .flex_col()
+                    .gap(px(10.0))
+                    .child(
+                        div()
+                            .text_size(px(12.0))
+                            .text_color(t.text_primary)
+                            .child(loc.t("uninstall.confirm_body")),
+                    )
+                    .child(
+                        div()
+                            .p(px(10.0))
+                            .rounded(px(6.0))
+                            .bg(t.panel_bg)
+                            .border_1()
+                            .border_color(t.border)
+                            .flex()
+                            .flex_col()
+                            .gap(px(5.0))
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .justify_between()
+                                    .child(section_title(loc.t("uninstall.targets_heading"), t))
+                                    .child(
+                                        div()
+                                            .text_size(px(11.0))
+                                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                                            .text_color(t.text_primary)
+                                            .child(format!(
+                                                "{}: {}",
+                                                loc.t("uninstall.current_size"),
+                                                format_size(summary.total_bytes)
+                                            )),
+                                    ),
+                            )
+                            .children(target_rows.into_iter().map(|(label, sz)| {
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .justify_between()
+                                    .gap(px(8.0))
+                                    .text_size(px(11.0))
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .min_w_0()
+                                            .text_color(t.text_secondary)
+                                            .truncate()
+                                            .child(format!("• {label}")),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex_shrink_0()
+                                            .text_color(t.text_muted)
+                                            .child(sz),
+                                    )
+                            })),
+                    )
+                    .child(
+                        div()
+                            .pt(px(4.0))
+                            .flex()
+                            .items_center()
+                            .justify_end()
+                            .gap(px(8.0))
+                            .child(toolbar_btn(
+                                "btn-uninstall-cancel",
+                                loc.t("uninstall.btn_cancel"),
+                                t,
+                                cx.listener(|this, _, _, cx| {
+                                    this.uninstall_modal = UninstallModalState::Closed;
+                                    cx.notify();
+                                }),
+                            ))
+                            .child(
+                                div()
+                                    .id("btn-uninstall-confirm")
+                                    .px(px(12.0))
+                                    .py(px(6.0))
+                                    .rounded(px(5.0))
+                                    .cursor(CursorStyle::PointingHand)
+                                    .bg(t.danger)
+                                    .text_size(px(11.5))
+                                    .font_weight(gpui::FontWeight::BOLD)
+                                    .text_color(t.accent_text)
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.execute_uninstall_cleanup(cx);
+                                    }))
+                                    .child(loc.t("uninstall.btn_confirm")),
+                            ),
+                    )
+                    .into_any_element()
+            }
+            UninstallModalState::Running => div()
+                .p(px(18.0))
+                .flex()
+                .items_center()
+                .justify_center()
+                .text_size(px(12.0))
+                .text_color(t.text_secondary)
+                .child(loc.t("uninstall.running"))
+                .into_any_element(),
+            UninstallModalState::Done(report) => {
+                let is_clean = report.is_completely_clean();
+                let freed = format_size(report.freed_bytes);
+                let remaining = report.remaining;
+
+                div()
+                    .p(px(14.0))
+                    .flex()
+                    .flex_col()
+                    .gap(px(10.0))
+                    .child(
+                        div()
+                            .text_size(px(12.0))
+                            .text_color(if is_clean { t.success } else { t.danger })
+                            .child(if is_clean {
+                                loc.t("uninstall.done_clean")
+                            } else {
+                                loc.t("uninstall.done_partial")
+                            }),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(11.0))
+                            .text_color(t.text_secondary)
+                            .child(format!("{}: {freed}", loc.t("uninstall.freed_label"))),
+                    )
+                    .when(!remaining.is_empty(), |el| {
+                        el.child(
+                            div()
+                                .p(px(8.0))
+                                .rounded(px(6.0))
+                                .bg(t.danger_bg)
+                                .border_1()
+                                .border_color(t.danger)
+                                .flex()
+                                .flex_col()
+                                .gap(px(4.0))
+                                .children(remaining.into_iter().map(|item| {
+                                    div()
+                                        .text_size(px(10.5))
+                                        .text_color(t.danger)
+                                        .truncate()
+                                        .child(format!("• {} ({})", item.path.display(), item.reason))
+                                })),
+                        )
+                    })
+                    .child(
+                        div()
+                            .pt(px(4.0))
+                            .flex()
+                            .items_center()
+                            .justify_end()
+                            .child(
+                                div()
+                                    .id("btn-uninstall-finish-exit")
+                                    .px(px(12.0))
+                                    .py(px(6.0))
+                                    .rounded(px(5.0))
+                                    .cursor(CursorStyle::PointingHand)
+                                    .bg(t.accent)
+                                    .text_size(px(11.5))
+                                    .font_weight(gpui::FontWeight::BOLD)
+                                    .text_color(t.accent_text)
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.finish_uninstall_exit(window, cx);
+                                    }))
+                                    .child(loc.t("uninstall.btn_finish_exit")),
+                            ),
+                    )
+                    .into_any_element()
+            }
+        };
+
+        Some(
+            div()
+                .id("uninstall-modal-backdrop")
+                .absolute()
+                .inset_0()
+                .occlude()
+                .bg(backdrop)
+                .flex()
+                .items_center()
+                .justify_center()
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(|this, _, _, cx| {
+                        cx.stop_propagation();
+                        if matches!(this.uninstall_modal, UninstallModalState::Confirm(_)) {
+                            this.uninstall_modal = UninstallModalState::Closed;
+                            cx.notify();
+                        }
+                    }),
+                )
+                .child(
+                    div()
+                        .id("uninstall-modal-card")
+                        .w(px(470.0))
+                        .rounded(px(10.0))
+                        .bg(t.card_bg)
+                        .border_1()
+                        .border_color(t.border_subtle)
+                        .shadow_lg()
+                        .flex()
+                        .flex_col()
+                        .overflow_hidden()
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                            cx.stop_propagation();
+                        })
+                        .child(
+                            div()
+                                .px(px(14.0))
+                                .py(px(10.0))
+                                .bg(t.bar_bg)
+                                .border_b_1()
+                                .border_color(t.border)
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .child(
+                                    div()
+                                        .text_size(px(13.0))
+                                        .font_weight(gpui::FontWeight::BOLD)
+                                        .text_color(t.text_primary)
+                                        .child(format!(
+                                            "{} — {}",
+                                            display_name(self.settings.language),
+                                            header_title
+                                        )),
+                                ),
+                        )
+                        .child(body),
                 )
                 .into_any_element(),
         )
@@ -4473,6 +4976,7 @@ impl Render for MainView {
         );
 
         let settings_overlay = self.render_settings_modal(cx);
+        let uninstall_overlay = self.render_uninstall_modal(cx);
         let context_menu_overlay = self.render_context_menu(window, cx);
         let history_overlay = self.render_history_popover(window, cx);
         let syntax_help_overlay = self.render_syntax_help_popover(window, cx);
@@ -4697,23 +5201,7 @@ impl Render for MainView {
                 }
             }))
             .on_action(cx.listener(|this, _: &DismissOverlay, window, cx| {
-                if this.context_menu.take().is_some() {
-                    cx.notify();
-                } else if this.history_open {
-                    this.history_open = false;
-                    cx.notify();
-                } else if this.syntax_help_open {
-                    this.syntax_help_open = false;
-                    cx.notify();
-                } else if this.preset_input_open {
-                    this.preset_input_open = false;
-                    cx.notify();
-                } else if this.palette.open {
-                    this.close_palette(window, cx);
-                } else if this.settings_open {
-                    this.settings_open = false;
-                    cx.notify();
-                }
+                this.dismiss_top_overlay(window, cx);
             }))
             .on_drop(cx.listener(|this, paths: &ExternalPaths, _, cx| {
                 if !this.is_dialog_open {
@@ -4768,6 +5256,7 @@ impl Render for MainView {
             .children(context_menu_overlay)
             .children(palette_overlay)
             .children(settings_overlay)
+            .children(uninstall_overlay)
             .when(self.is_dialog_open, |el| {
                 el.child(
                     div()

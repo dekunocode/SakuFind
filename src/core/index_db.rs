@@ -1888,6 +1888,7 @@ pub struct DbService {
     events_rx: async_channel::Receiver<DbEvent>,
     shutdown_flag: Arc<AtomicBool>,
     watcher: Arc<Mutex<Option<FolderWatcher>>>,
+    worker_handles: Arc<Mutex<Vec<std::thread::JoinHandle<()>>>>,
 }
 
 impl DbService {
@@ -1911,6 +1912,7 @@ impl DbService {
         let (search_tx, search_rx) = async_channel::unbounded::<SearchCmd>();
         let (preview_tx, preview_rx) = async_channel::unbounded::<PreviewCmd>();
         let (events_tx, events_rx) = async_channel::unbounded::<DbEvent>();
+        let mut worker_handles = Vec::with_capacity(3);
 
         // 1. Resident Writer Thread:
         //    - Opens/migrates SQLite v2
@@ -1926,7 +1928,7 @@ impl DbService {
             let ev_tx = events_tx.clone();
             let stop_flag = Arc::clone(&shutdown_flag);
 
-            let _ = std::thread::Builder::new()
+            if let Ok(handle) = std::thread::Builder::new()
                 .name("db-writer".into())
                 .spawn(move || {
                     let mut db = match IndexDb::open(&path) {
@@ -2101,7 +2103,10 @@ impl DbService {
                             WriterCmd::Shutdown => break,
                         }
                     }
-                });
+                })
+            {
+                worker_handles.push(handle);
+            }
         }
 
         // 2. Resident Search Reader Thread (ZERO WalkBuilder disk scan! Lock-free SoA + Bigram + SQLite)
@@ -2112,7 +2117,7 @@ impl DbService {
             let fi_shared = Arc::clone(&shared_file_index);
             let bi_shared = Arc::clone(&shared_bigram_index);
 
-            let _ = std::thread::Builder::new()
+            if let Ok(handle) = std::thread::Builder::new()
                 .name("db-search-reader".into())
                 .spawn(move || {
                     let mut db_opt: Option<IndexDb> = None;
@@ -2203,14 +2208,17 @@ impl DbService {
                             SearchCmd::Shutdown => break,
                         }
                     }
-                });
+                })
+            {
+                worker_handles.push(handle);
+            }
         }
 
         // 3. Resident Preview & Stats Reader Thread (`PRAGMA query_only = ON`)
         {
             let path = db_path;
             let latch = Arc::clone(&init_latch);
-            let _ = std::thread::Builder::new()
+            if let Ok(handle) = std::thread::Builder::new()
                 .name("db-preview-reader".into())
                 .spawn(move || {
                     let mut db_opt: Option<IndexDb> = None;
@@ -2250,7 +2258,10 @@ impl DbService {
                             PreviewCmd::Shutdown => break,
                         }
                     }
-                });
+                })
+            {
+                worker_handles.push(handle);
+            }
         }
 
         // 4. Realtime Filesystem Watcher (B2: `notify` / `ReadDirectoryChangesW`)
@@ -2266,6 +2277,7 @@ impl DbService {
             events_rx,
             shutdown_flag,
             watcher: Arc::new(Mutex::new(Some(watcher))),
+            worker_handles: Arc::new(Mutex::new(worker_handles)),
         }
     }
 
@@ -2370,6 +2382,20 @@ impl DbService {
         let _ = self.writer_tx.send_blocking(WriterCmd::Shutdown);
         let _ = self.search_tx.send_blocking(SearchCmd::Shutdown);
         let _ = self.preview_tx.send_blocking(PreviewCmd::Shutdown);
+    }
+
+    /// Stops all resident DB threads and joins them so SQLite file handles (`index.db`,
+    /// `-wal`, `-shm`) are completely released before deleting the data directory.
+    pub fn shutdown_and_wait(&self) {
+        self.shutdown();
+        let handles = if let Ok(mut guard) = self.worker_handles.lock() {
+            std::mem::take(&mut *guard)
+        } else {
+            Vec::new()
+        };
+        for handle in handles {
+            let _ = handle.join();
+        }
     }
 }
 

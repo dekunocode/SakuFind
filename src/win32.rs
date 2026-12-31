@@ -272,3 +272,72 @@ pub fn open_in_external_editor(path: &Path, line: Option<usize>) -> Result<(), S
         Err("Not supported on non-Windows platforms".to_string())
     }
 }
+
+/// Best-effort attaches to the parent process's console when running a `windows_subsystem = "windows"`
+/// binary from a terminal (e.g., `--uninstall --yes`). No-op if no parent console exists.
+pub fn attach_parent_console() {
+    #[cfg(target_os = "windows")]
+    {
+        const ATTACH_PARENT_PROCESS: u32 = u32::MAX;
+        #[link(name = "kernel32")]
+        unsafe extern "system" {
+            fn AttachConsole(dw_process_id: u32) -> i32;
+        }
+        unsafe {
+            let _ = AttachConsole(ATTACH_PARENT_PROCESS);
+        }
+    }
+}
+
+/// Shows a synchronous Win32 Yes/No confirmation `MessageBoxW`.
+/// ONLY call outside the GPUI UI thread (e.g. CLI `--uninstall` before GPUI starts, or a dedicated worker thread).
+pub fn message_box_confirm_blocking(title: &str, message: &str) -> bool {
+    #[cfg(target_os = "windows")]
+    {
+        const MB_YESNO: u32 = 0x0000_0004;
+        const MB_ICONWARNING: u32 = 0x0000_0030;
+        const MB_DEFBUTTON2: u32 = 0x0000_0100;
+        const IDYES: i32 = 6;
+        run_message_box_raw(title, message, MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2) == IDYES
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = (title, message);
+        false
+    }
+}
+
+/// Shows a synchronous Win32 informational/warning `MessageBoxW`.
+/// ONLY call outside the GPUI UI thread (e.g. CLI `--uninstall` before GPUI starts, or a dedicated worker thread).
+pub fn message_box_info_blocking(title: &str, message: &str, is_warning: bool) {
+    #[cfg(target_os = "windows")]
+    {
+        const MB_OK: u32 = 0x0000_0000;
+        const MB_ICONWARNING: u32 = 0x0000_0030;
+        const MB_ICONINFORMATION: u32 = 0x0000_0040;
+        let icon = if is_warning {
+            MB_ICONWARNING
+        } else {
+            MB_ICONINFORMATION
+        };
+        let _ = run_message_box_raw(title, message, MB_OK | icon);
+    }
+    #[cfg(not(target_os = "windows"))]
+    let _ = (title, message, is_warning);
+}
+
+#[cfg(target_os = "windows")]
+fn run_message_box_raw(title: &str, message: &str, flags: u32) -> i32 {
+    #[link(name = "user32")]
+    unsafe extern "system" {
+        fn MessageBoxW(
+            hwnd: isize,
+            lp_text: *const u16,
+            lp_caption: *const u16,
+            u_type: u32,
+        ) -> i32;
+    }
+    let text_w: Vec<u16> = message.encode_utf16().chain(std::iter::once(0)).collect();
+    let title_w: Vec<u16> = title.encode_utf16().chain(std::iter::once(0)).collect();
+    unsafe { MessageBoxW(0, text_w.as_ptr(), title_w.as_ptr(), flags) }
+}

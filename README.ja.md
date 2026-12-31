@@ -62,6 +62,25 @@ cargo build --release
 cargo build --release --features offline --bin nandemo-kensaku-kun
 ```
 
+## アンインストール
+
+SakuFind は単一 exe 配布でレジストリ登録を行いません。以下のいずれかの方法でアプリデータ・一時ファイル・送る (SendTo) ショートカットを残骸ゼロで削除したあと、`sakufind.exe` 本体を削除してください（検索対象の元ファイルは一切削除されません）。
+
+- **アプリ内から削除（推奨）**: 設定画面の「**アンインストール準備 / アプリデータ削除**」またはコマンドパレット（`Ctrl+K`）→「**アンインストール準備（アプリデータを全削除して終了）**」を実行。完了後に exe のあるフォルダが開くので、`sakufind.exe` を削除します。
+- **CLI で削除**: GUI を起動せずデータ類を一括削除できます。
+  ```powershell
+  # 確認ダイアログ付きで削除し、exe のフォルダを開く
+  .\sakufind.exe --uninstall
+
+  # 非対話で確認スキップ（自動化・スクリプト向け）
+  .\sakufind.exe --uninstall --yes
+  ```
+- **手動削除パス**:
+  - `%LOCALAPPDATA%\SakuFind\`（`index.db` / `settings.json` 等）
+  - `%TEMP%\SakuFind\`（展開済み `pdfium.dll` / サンプルワークスペース）
+  - `%APPDATA%\Microsoft\Windows\SendTo\SakuFind.lnk`（登録している場合）
+  - exe 同階層の `sakufind.exe.old` / `sakufind.exe.part`（存在する場合）
+
 ## ライセンス
 
 MIT License — [LICENSE](LICENSE) を参照してください。

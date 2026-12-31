@@ -62,6 +62,25 @@ cargo build --release
 cargo build --release --features offline --bin nandemo-kensaku-kun
 ```
 
+## Uninstall
+
+SakuFind is distributed as a single standalone `.exe` and writes nothing to the Windows Registry. Remove all app data, temporary files, and the optional SendTo shortcut with any of the options below, then delete `sakufind.exe` itself (your original indexed files are never touched):
+
+- **From inside the app (recommended)**: Open **Settings** → **Uninstall Preparation / Delete App Data** (or press `Ctrl+K` → **Prepare Uninstall (Delete All App Data & Exit)**). After cleanup, Explorer opens to `sakufind.exe` so you can delete the executable.
+- **Via CLI**: Clean up without launching the GUI or SQLite:
+  ```powershell
+  # Interactive confirmation + reveal exe in Explorer
+  .\sakufind.exe --uninstall
+
+  # Non-interactive (skip confirmation prompt)
+  .\sakufind.exe --uninstall --yes
+  ```
+- **Manual deletion paths**:
+  - `%LOCALAPPDATA%\SakuFind\` (`index.db`, `settings.json`, etc.)
+  - `%TEMP%\SakuFind\` (extracted `pdfium.dll`, sample workspace)
+  - `%APPDATA%\Microsoft\Windows\SendTo\SakuFind.lnk` (if registered)
+  - `sakufind.exe.old` / `sakufind.exe.part` next to the `.exe` (if present)
+
 ## License
 
 MIT License — see [LICENSE](LICENSE).
